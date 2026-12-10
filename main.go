@@ -334,6 +334,9 @@ func writeJSON(w io.Writer, v any) error {
 
 // parseDuration は time.ParseDuration に日数の指定（"7d"、"1d12h"）を加えたもの。
 func parseDuration(s string) (time.Duration, error) {
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
 	var days int64
 	rest := s
 	if i := strings.IndexByte(s, 'd'); i >= 0 {
