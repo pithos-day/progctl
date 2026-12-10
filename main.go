@@ -22,6 +22,9 @@ const (
 	exitError    = 1 // 一般的なエラー（終わった記録の更新、既にある id など）
 	exitUsage    = 2 // 引数の誤り
 	exitNotFound = 3 // id が存在しない
+	exitFail     = 4 // wait: 作業が fail で終わった
+	exitStale    = 5 // wait: 作業が stale になった
+	exitTimeout  = 6 // wait: --timeout までに終わらなかった
 )
 
 const usage = `usage:
@@ -31,6 +34,7 @@ const usage = `usage:
   progctl get <id> [--json]
   progctl list [--json] [--all]
   progctl clean [--older-than <duration>]
+  progctl wait <id> [--timeout <duration>] [--interval <duration>] [--json]
 `
 
 // usageError は引数の誤りを表す。終了コード 2 になる。
@@ -41,6 +45,14 @@ func (e usageError) Error() string { return e.msg }
 func usagef(format string, a ...any) error {
 	return usageError{fmt.Sprintf(format, a...)}
 }
+
+// exitCodeError は決まった終了コードで終わるエラー（wait の fail / stale / timeout）。
+type exitCodeError struct {
+	code int
+	msg  string
+}
+
+func (e exitCodeError) Error() string { return e.msg }
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == hook.RunnerArg {
@@ -62,6 +74,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		"get":    cmdGet,
 		"list":   cmdList,
 		"clean":  cmdClean,
+		"wait":   cmdWait,
 	}
 	name := args[0]
 	if name == "-h" || name == "--help" || name == "help" {
@@ -76,9 +89,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	err := cmd(args[1:], stdout)
 	var ue usageError
+	var ce exitCodeError
 	switch {
 	case err == nil:
 		return exitOK
+	case errors.As(err, &ce):
+		fmt.Fprintf(stderr, "progctl %s: %v\n", name, err)
+		return ce.code
 	case errors.Is(err, flag.ErrHelp):
 		fmt.Fprint(stdout, usage)
 		return exitOK
@@ -330,6 +347,78 @@ func cmdClean(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, id)
 	}
 	return err
+}
+
+func cmdWait(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("wait", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "")
+	timeoutFlag := fs.String("timeout", "", "")
+	intervalFlag := fs.String("interval", "1s", "")
+	pos, err := parse(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	id := pos[0]
+	if !store.ValidID(id) {
+		return store.ErrInvalidID
+	}
+	interval, err := parseDuration(*intervalFlag)
+	if err != nil {
+		return usagef("invalid --interval: %v", err)
+	}
+	if interval <= 0 {
+		return usagef("--interval must be positive")
+	}
+	var deadline time.Time // ゼロなら無期限
+	if *timeoutFlag != "" {
+		timeout, err := parseDuration(*timeoutFlag)
+		if err != nil {
+			return usagef("invalid --timeout: %v", err)
+		}
+		deadline = time.Now().Add(timeout)
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	var r *store.Record
+	for {
+		if r, err = s.Get(id); err != nil {
+			return err // 待っている間に clean された場合も ErrNotFound（3）
+		}
+		if r.State != store.StateRunning {
+			break
+		}
+		wait := interval
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
+				break
+			}
+			wait = min(wait, left)
+		}
+		time.Sleep(wait)
+	}
+
+	if *asJSON {
+		err = writeJSON(stdout, r)
+	} else {
+		fmt.Fprintln(stdout, formatLine(r))
+	}
+	if err != nil {
+		return err
+	}
+	switch r.State {
+	case store.StateOK:
+		return nil
+	case store.StateFail:
+		return exitCodeError{exitFail, id + ": finished with fail"}
+	case store.StateStale:
+		return exitCodeError{exitStale, id + ": stale (the process is gone)"}
+	default:
+		return exitCodeError{exitTimeout, id + ": timed out"}
+	}
 }
 
 // writeJSON は v を 1 行の JSON として書く。
