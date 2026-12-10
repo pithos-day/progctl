@@ -34,8 +34,9 @@ func TestMain(m *testing.M) {
 
 type env struct {
 	t      *testing.T
-	dir    string // XDG_RUNTIME_DIR
-	config string // XDG_CONFIG_HOME
+	dir    string   // XDG_RUNTIME_DIR
+	config string   // XDG_CONFIG_HOME
+	extra  []string // 追加の環境変数
 }
 
 func newEnv(t *testing.T) *env {
@@ -45,11 +46,11 @@ func newEnv(t *testing.T) *env {
 
 // environ は progctl に渡す環境変数を返す。
 func (e *env) environ() []string {
-	return append(os.Environ(),
+	return append(append(os.Environ(),
 		"XDG_RUNTIME_DIR="+e.dir,
 		"XDG_CONFIG_HOME="+e.config,
 		"PROGCTL_NO_HOOKS=",
-	)
+	), e.extra...)
 }
 
 // run は progctl を実行し、stdout と終了コードを返す。
@@ -341,5 +342,136 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(n); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+// hook は hooks.d に実行可能なスクリプトを置く。
+func (e *env) hook(name, script string) {
+	e.t.Helper()
+	dir := filepath.Join(e.config, "progctl", "hooks.d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// waitFile は path ができるまでポーリングで待ち、中身を返す。
+func waitFile(t *testing.T, path string) string {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if data, err := os.ReadFile(path); err == nil {
+			return string(data)
+		}
+	}
+	t.Fatalf("%s was not created", path)
+	return ""
+}
+
+func TestHooks(t *testing.T) {
+	e := newEnv(t)
+	out := t.TempDir()
+	// 途中まで書いたファイルを読まないよう、書き終えてから mv する。
+	e.hook("10-record", fmt.Sprintf(`f=%s/$PROGCTL_EVENT-$PROGCTL_ID
+{ echo "$PROGCTL_EVENT $PROGCTL_ID $PROGCTL_STATE"; cat; } > "$f.tmp" && mv "$f.tmp" "$f"
+`, out))
+	// 名前順に 1 つずつ実行されること
+	e.hook("20-order-a", fmt.Sprintf("echo a >> %s/order-$PROGCTL_EVENT-$PROGCTL_ID\n", out))
+	e.hook("30-order-b", fmt.Sprintf(`f=%s/order-$PROGCTL_EVENT-$PROGCTL_ID
+echo b >> "$f" && mv "$f" "$f.done"
+`, out))
+	// 実行できないファイルとディレクトリは無視する
+	hooksDir := filepath.Join(e.config, "progctl", "hooks.d")
+	if err := os.WriteFile(filepath.Join(hooksDir, "00-noexec"), []byte("#!/bin/sh\nexit 0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(hooksDir, "05-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	id := e.start("--label", "hooked", "--total", "2")
+	afterStart := e.ok("get", id, "--json")
+	if got, want := waitFile(t, filepath.Join(out, "start-"+id)), "start "+id+" running\n"+afterStart; got != want {
+		t.Errorf("start hook got %q, want %q", got, want)
+	}
+	if got := waitFile(t, filepath.Join(out, "order-start-"+id+".done")); got != "a\nb\n" {
+		t.Errorf("hook order = %q", got)
+	}
+
+	e.ok("update", id, "--inc", "1", "--message", "a.zip")
+	afterUpdate := e.ok("get", id, "--json")
+	if got, want := waitFile(t, filepath.Join(out, "update-"+id)), "update "+id+" running\n"+afterUpdate; got != want {
+		t.Errorf("update hook got %q, want %q", got, want)
+	}
+
+	e.ok("finish", id, "--status", "fail")
+	afterFinish := e.ok("get", id, "--json")
+	if got, want := waitFile(t, filepath.Join(out, "finish-"+id)), "finish "+id+" fail\n"+afterFinish; got != want {
+		t.Errorf("finish hook got %q, want %q", got, want)
+	}
+
+	// clean では削除前の記録を渡す
+	e.ok("clean")
+	if got, want := waitFile(t, filepath.Join(out, "clean-"+id)), "clean "+id+" fail\n"+afterFinish; got != want {
+		t.Errorf("clean hook got %q, want %q", got, want)
+	}
+
+	// PROGCTL_NO_HOOKS=1 ならフックを実行しない。後からフックを有効にした
+	// 作業の通知を待ってから、無効にした作業の通知がないことを確かめる。
+	quiet := &env{t: t, dir: e.dir, config: e.config, extra: []string{"PROGCTL_NO_HOOKS=1"}}
+	q := quiet.start("--label", "quiet")
+	loud := e.start("--label", "loud")
+	waitFile(t, filepath.Join(out, "order-start-"+loud+".done"))
+	if _, err := os.Stat(filepath.Join(out, "start-"+q)); err == nil {
+		t.Errorf("hook ran with PROGCTL_NO_HOOKS=1")
+	}
+}
+
+func TestHooksDoNotBlock(t *testing.T) {
+	e := newEnv(t)
+	out := t.TempDir()
+	e.hook("10-fail", "echo noise; echo noise >&2; exit 1\n")
+	e.hook("20-slow", "sleep 2\n")
+	e.hook("30-last", fmt.Sprintf("cat > %s/$PROGCTL_EVENT.tmp && mv %s/$PROGCTL_EVENT.tmp %s/$PROGCTL_EVENT\n", out, out, out))
+
+	begin := time.Now()
+	id := e.start("--label", "x")
+	e.ok("update", id, "--inc", "1")
+	e.ok("finish", id)
+	e.code(1, "finish", id) // フックがあっても既存のエラーの終了コードは変わらない
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Errorf("commands took %v with a slow hook", elapsed)
+	}
+	if line := e.ok("get", id); !strings.HasPrefix(line, id+"  ok  ") {
+		t.Errorf("get = %q", line)
+	}
+	// 失敗するフックや遅いフックの後のフックも実行される（ここで遅いフックの終了も待つ）
+	for _, ev := range []string{"start", "update", "finish"} {
+		waitFile(t, filepath.Join(out, ev))
+	}
+}
+
+func TestHookCallsProgctl(t *testing.T) {
+	e := newEnv(t)
+	out := t.TempDir()
+	// フックの中から、ロックを取らない list と、ロックを取る update を呼ぶ。
+	// update もフックを起こすので、start のときだけ呼ぶ。
+	e.hook("10-nested", fmt.Sprintf(`[ "$PROGCTL_EVENT" = start ] || exit 0
+%[1]s list --json > %[2]s/list.tmp && mv %[2]s/list.tmp %[2]s/list
+%[1]s update "$PROGCTL_ID" --message from-hook && touch %[2]s/updated
+`, bin, out))
+
+	id := e.start("--label", "nested")
+	var rs []record
+	if err := json.Unmarshal([]byte(waitFile(t, filepath.Join(out, "list"))), &rs); err != nil {
+		t.Fatal(err)
+	}
+	if len(rs) != 1 || rs[0].ID != id {
+		t.Errorf("list from hook = %+v", rs)
+	}
+	waitFile(t, filepath.Join(out, "updated"))
+	if r := e.get(id); r.Message == nil || *r.Message != "from-hook" {
+		t.Errorf("update from hook: %+v", r)
 	}
 }
