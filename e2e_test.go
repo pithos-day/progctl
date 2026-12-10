@@ -416,6 +416,10 @@ echo b >> "$f" && mv "$f" "$f.done"
 	if got, want := waitFile(t, filepath.Join(out, "clean-"+id)), "clean "+id+" fail\n"+afterFinish; got != want {
 		t.Errorf("clean hook got %q, want %q", got, want)
 	}
+	// 後始末の前に、各イベントで最後に動くフックが終わるのを待つ
+	for _, ev := range []string{"update", "finish", "clean"} {
+		waitFile(t, filepath.Join(out, "order-"+ev+"-"+id+".done"))
+	}
 
 	// PROGCTL_NO_HOOKS=1 ならフックを実行しない。後からフックを有効にした
 	// 作業の通知を待ってから、無効にした作業の通知がないことを確かめる。
