@@ -1,0 +1,364 @@
+// Package store は作業の記録をファイルに保存する。
+//
+// 記録は <dir>/<id>.json に 1 件ずつ置く。書き込みは一時ファイルに書いてから
+// rename するのでアトミックになり、読み取り側はロックを取らない。書き込み側は
+// <dir>/.lock を flock して、読み取りから rename までを直列化する。
+package store
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	ErrNotFound  = errors.New("no such id")
+	ErrExists    = errors.New("id already exists")
+	ErrFinished  = errors.New("already finished")
+	ErrInvalidID = errors.New("invalid id (allowed: [A-Za-z0-9._-], must start with a letter or digit, max 64 chars)")
+)
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// ValidID は id がファイル名として安全に使えるかを返す。
+func ValidID(id string) bool {
+	return idPattern.MatchString(id)
+}
+
+type Store struct {
+	dir string
+}
+
+// Open は保存先のディレクトリを用意して Store を返す。
+// 保存先は $XDG_RUNTIME_DIR/progctl、この変数がなければ /tmp/progctl-$UID。
+func Open() (*Store, error) {
+	uid := os.Getuid()
+	dir := "/tmp/progctl-" + strconv.Itoa(uid)
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		dir = filepath.Join(xdg, "progctl")
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
+	// /tmp のような共有の場所で、他人が先に作ったディレクトリや symlink を使わないようにする。
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	switch {
+	case !fi.IsDir():
+		return nil, fmt.Errorf("%s: not a directory", dir)
+	case !ok || int(st.Uid) != uid:
+		return nil, fmt.Errorf("%s: not owned by the current user", dir)
+	case fi.Mode().Perm()&0o077 != 0:
+		return nil, fmt.Errorf("%s: permissions must be 0700 (got %04o)", dir, fi.Mode().Perm())
+	}
+	return &Store{dir: dir}, nil
+}
+
+func (s *Store) path(id string) string {
+	return filepath.Join(s.dir, id+".json")
+}
+
+// lock は書き込み用のロックを取り、解放する関数を返す。
+// .lock は消さない（消すと別のプロセスが別の inode をロックしてしまう）。
+func (s *Store) lock() (func(), error) {
+	f, err := os.OpenFile(filepath.Join(s.dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if !errors.Is(err, syscall.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { f.Close() }, nil
+}
+
+// commit は記録を変更する唯一の場所。after が nil なら削除する。
+// 呼び出し側はロックを取っておくこと。状態の変化を通知するフックは
+// ここに追加する（before は変更前、作成時は nil）。
+func (s *Store) commit(before, after *Record) error {
+	if after == nil {
+		return os.Remove(s.path(before.ID))
+	}
+	after.Percentage = percentage(after.Done, after.Total)
+	data, err := json.MarshalIndent(after, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(s.dir, ".tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // rename に成功していれば何もしない
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.path(after.ID))
+}
+
+// read はファイルの内容をそのまま返す（stale への変換はしない）。
+func (s *Store) read(id string) (*Record, error) {
+	data, err := os.ReadFile(s.path(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%s: %w", id, ErrNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var r Record
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("%s: broken record: %w", id, err)
+	}
+	return &r, nil
+}
+
+type StartOptions struct {
+	ID    string // 空なら自動で採番する
+	Label string
+	Unit  string
+	Total *int64
+	PID   *int
+}
+
+func (s *Store) Start(o StartOptions) (*Record, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	id := o.ID
+	if id == "" {
+		for id == "" || s.exists(id) {
+			id = newID()
+		}
+	} else if !ValidID(id) {
+		return nil, ErrInvalidID
+	} else if s.exists(id) {
+		return nil, fmt.Errorf("%s: %w", id, ErrExists)
+	}
+
+	t := now()
+	r := &Record{
+		ID:        id,
+		Label:     o.Label,
+		State:     StateRunning,
+		Total:     o.Total,
+		Unit:      o.Unit,
+		StartedAt: t,
+		UpdatedAt: t,
+	}
+	if o.PID != nil {
+		r.setPID(*o.PID)
+	}
+	if err := s.commit(nil, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (s *Store) exists(id string) bool {
+	_, err := os.Lstat(s.path(id))
+	return err == nil
+}
+
+func newID() string {
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// UpdateOptions の nil の項目は変更しない。Done と Inc は同時に指定しない。
+type UpdateOptions struct {
+	Done    *int64
+	Inc     *int64
+	Total   *int64
+	PID     *int
+	Message *string
+}
+
+func (s *Store) Update(id string, o UpdateOptions) (*Record, error) {
+	return s.modify(id, func(r *Record) {
+		if o.Done != nil {
+			r.Done = *o.Done
+		}
+		if o.Inc != nil {
+			r.Done += *o.Inc
+		}
+		if o.Total != nil {
+			r.Total = o.Total
+		}
+		if o.PID != nil {
+			r.setPID(*o.PID)
+		}
+		if o.Message != nil {
+			r.Message = o.Message
+		}
+	})
+}
+
+// Finish は作業を ok か fail として記録する。stale の作業も終わらせられる。
+func (s *Store) Finish(id, state string, message *string) (*Record, error) {
+	return s.modify(id, func(r *Record) {
+		t := now()
+		r.State = state
+		r.FinishedAt = &t
+		if message != nil {
+			r.Message = message
+		}
+	})
+}
+
+// modify は実行中（stale を含む）の記録をロックの中で読み、変更して書き戻す。
+func (s *Store) modify(id string, change func(*Record)) (*Record, error) {
+	if !ValidID(id) {
+		return nil, ErrInvalidID
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	before, err := s.read(id)
+	if err != nil {
+		return nil, err
+	}
+	if before.State != StateRunning {
+		return nil, fmt.Errorf("%s: %w (%s)", id, ErrFinished, before.State)
+	}
+	after := *before
+	change(&after)
+	after.UpdatedAt = now()
+	if err := s.commit(before, &after); err != nil {
+		return nil, err
+	}
+	after.resolve()
+	return &after, nil
+}
+
+func (s *Store) Get(id string) (*Record, error) {
+	if !ValidID(id) {
+		return nil, ErrInvalidID
+	}
+	r, err := s.read(id)
+	if err != nil {
+		return nil, err
+	}
+	r.resolve()
+	return r, nil
+}
+
+// List は記録を started_at（同じなら id）の順に返す。
+// all が false なら running と stale だけを返す。
+func (s *Store) List(all bool) ([]*Record, error) {
+	recs, err := s.readAll()
+	if err != nil {
+		return nil, err
+	}
+	out := []*Record{}
+	for _, r := range recs {
+		if all || r.State == StateRunning || r.State == StateStale {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) readAll() ([]*Record, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var recs []*Record
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		r, err := s.read(strings.TrimSuffix(name, ".json"))
+		if errors.Is(err, ErrNotFound) {
+			continue // ReadDir の後に clean で消された
+		}
+		if err != nil {
+			return nil, err
+		}
+		r.resolve()
+		recs = append(recs, r)
+	}
+	sort.Slice(recs, func(i, j int) bool {
+		if !recs[i].StartedAt.Equal(recs[j].StartedAt) {
+			return recs[i].StartedAt.Before(recs[j].StartedAt)
+		}
+		return recs[i].ID < recs[j].ID
+	})
+	return recs, nil
+}
+
+// Clean は ok / fail / stale の記録を削除し、削除した id を返す。
+// olderThan が正なら、終わってから（stale は最後の更新から）それより時間が
+// 経ったものだけを削除する。running の記録は削除しない。
+func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	recs, err := s.readAll()
+	if err != nil {
+		return nil, err
+	}
+	removed := []string{}
+	for _, r := range recs {
+		ref := r.UpdatedAt
+		switch r.State {
+		case StateOK, StateFail:
+			if r.FinishedAt != nil {
+				ref = *r.FinishedAt
+			}
+		case StateStale:
+		default:
+			continue
+		}
+		if olderThan > 0 && time.Since(ref) < olderThan {
+			continue
+		}
+		if err := s.commit(r, nil); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return removed, err
+		}
+		removed = append(removed, r.ID)
+	}
+	return removed, nil
+}
