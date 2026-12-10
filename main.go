@@ -1,0 +1,358 @@
+// progctl はバックグラウンドで動く作業の進捗を記録し、他のプロセスから確認できるようにする。
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pithos-day/progctl/internal/store"
+)
+
+// 終了コード
+const (
+	exitOK       = 0
+	exitError    = 1 // 一般的なエラー（終わった記録の更新、既にある id など）
+	exitUsage    = 2 // 引数の誤り
+	exitNotFound = 3 // id が存在しない
+)
+
+const usage = `usage:
+  progctl start --label <text> [--total N] [--unit <unit>] [--pid PID] [--id ID]
+  progctl update <id> [--done N | --inc N] [--total N] [--pid PID] [--message <text>]
+  progctl finish <id> [--status ok|fail] [--message <text>]
+  progctl get <id> [--json]
+  progctl list [--json] [--all]
+  progctl clean [--older-than <duration>]
+`
+
+// usageError は引数の誤りを表す。終了コード 2 になる。
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usagef(format string, a ...any) error {
+	return usageError{fmt.Sprintf(format, a...)}
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprint(stderr, usage)
+		return exitUsage
+	}
+	cmds := map[string]func([]string, io.Writer) error{
+		"start":  cmdStart,
+		"update": cmdUpdate,
+		"finish": cmdFinish,
+		"get":    cmdGet,
+		"list":   cmdList,
+		"clean":  cmdClean,
+	}
+	name := args[0]
+	if name == "-h" || name == "--help" || name == "help" {
+		fmt.Fprint(stdout, usage)
+		return exitOK
+	}
+	cmd, ok := cmds[name]
+	if !ok {
+		fmt.Fprintf(stderr, "progctl: unknown command %q\n%s", name, usage)
+		return exitUsage
+	}
+
+	err := cmd(args[1:], stdout)
+	var ue usageError
+	switch {
+	case err == nil:
+		return exitOK
+	case errors.Is(err, flag.ErrHelp):
+		fmt.Fprint(stdout, usage)
+		return exitOK
+	case errors.As(err, &ue), errors.Is(err, store.ErrInvalidID):
+		fmt.Fprintf(stderr, "progctl %s: %v\n%s", name, err, usage)
+		return exitUsage
+	case errors.Is(err, store.ErrNotFound):
+		fmt.Fprintf(stderr, "progctl %s: %v\n", name, err)
+		return exitNotFound
+	default:
+		fmt.Fprintf(stderr, "progctl %s: %v\n", name, err)
+		return exitError
+	}
+}
+
+// parse はフラグと位置引数を混在させて解析する（`update <id> --done 5` の語順のため）。
+// 標準の flag パッケージは最初の位置引数で解析をやめるので、位置引数を取り除きながら繰り返す。
+func parse(fs *flag.FlagSet, args []string, npos int) ([]string, error) {
+	fs.SetOutput(io.Discard)
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, usageError{err.Error()}
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(pos) != npos {
+		return nil, usagef("expected %d argument(s), got %d", npos, len(pos))
+	}
+	return pos, nil
+}
+
+// optInt は指定されたかどうかを区別できる 0 以上の整数フラグ。
+type optInt struct{ v *int64 }
+
+func (o *optInt) String() string {
+	if o.v == nil {
+		return ""
+	}
+	return strconv.FormatInt(*o.v, 10)
+}
+
+func (o *optInt) Set(s string) error {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("not an integer: %q", s)
+	}
+	if n < 0 {
+		return fmt.Errorf("must not be negative: %d", n)
+	}
+	o.v = &n
+	return nil
+}
+
+// pid は --pid の値を 1 以上の pid として返す。指定されていなければ nil。
+func (o *optInt) pid() (*int, error) {
+	if o.v == nil {
+		return nil, nil
+	}
+	if *o.v < 1 || *o.v > 1<<22 {
+		return nil, usagef("invalid --pid: %d", *o.v)
+	}
+	p := int(*o.v)
+	return &p, nil
+}
+
+// optString は指定されたかどうかを区別できる文字列フラグ。
+type optString struct{ v *string }
+
+func (o *optString) String() string {
+	if o.v == nil {
+		return ""
+	}
+	return *o.v
+}
+
+func (o *optString) Set(s string) error {
+	o.v = &s
+	return nil
+}
+
+func cmdStart(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	label := fs.String("label", "", "")
+	unit := fs.String("unit", "items", "")
+	id := fs.String("id", "", "")
+	var total, pid optInt
+	fs.Var(&total, "total", "")
+	fs.Var(&pid, "pid", "")
+	if _, err := parse(fs, args, 0); err != nil {
+		return err
+	}
+	if *label == "" {
+		return usagef("--label is required")
+	}
+	if *unit == "" {
+		return usagef("--unit must not be empty")
+	}
+	if *id != "" && !store.ValidID(*id) {
+		return store.ErrInvalidID
+	}
+	p, err := pid.pid()
+	if err != nil {
+		return err
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	r, err := s.Start(store.StartOptions{ID: *id, Label: *label, Unit: *unit, Total: total.v, PID: p})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, r.ID)
+	return nil
+}
+
+func cmdUpdate(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	var done, inc, total, pid optInt
+	var message optString
+	fs.Var(&done, "done", "")
+	fs.Var(&inc, "inc", "")
+	fs.Var(&total, "total", "")
+	fs.Var(&pid, "pid", "")
+	fs.Var(&message, "message", "")
+	pos, err := parse(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	if done.v != nil && inc.v != nil {
+		return usagef("--done and --inc cannot be used together")
+	}
+	if fs.NFlag() == 0 {
+		return usagef("nothing to update (use --done, --inc, --total, --pid or --message)")
+	}
+	p, err := pid.pid()
+	if err != nil {
+		return err
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	_, err = s.Update(pos[0], store.UpdateOptions{
+		Done: done.v, Inc: inc.v, Total: total.v, PID: p, Message: message.v,
+	})
+	return err
+}
+
+func cmdFinish(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("finish", flag.ContinueOnError)
+	status := fs.String("status", store.StateOK, "")
+	var message optString
+	fs.Var(&message, "message", "")
+	pos, err := parse(fs, args, 1)
+	if err != nil {
+		return err
+	}
+	if *status != store.StateOK && *status != store.StateFail {
+		return usagef("--status must be ok or fail: %q", *status)
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	_, err = s.Finish(pos[0], *status, message.v)
+	return err
+}
+
+func cmdGet(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("get", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "")
+	pos, err := parse(fs, args, 1)
+	if err != nil {
+		return err
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	r, err := s.Get(pos[0])
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(stdout, r)
+	}
+	fmt.Fprintln(stdout, formatLine(r))
+	return nil
+}
+
+func cmdList(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "")
+	all := fs.Bool("all", false, "")
+	if _, err := parse(fs, args, 0); err != nil {
+		return err
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	recs, err := s.List(*all)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSON(stdout, recs)
+	}
+	for _, r := range recs {
+		fmt.Fprintln(stdout, formatLine(r))
+	}
+	return nil
+}
+
+func cmdClean(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
+	olderThan := fs.String("older-than", "", "")
+	if _, err := parse(fs, args, 0); err != nil {
+		return err
+	}
+	var d time.Duration
+	if *olderThan != "" {
+		var err error
+		if d, err = parseDuration(*olderThan); err != nil {
+			return usagef("invalid --older-than: %v", err)
+		}
+	}
+
+	s, err := store.Open()
+	if err != nil {
+		return err
+	}
+	removed, err := s.Clean(d)
+	for _, id := range removed {
+		fmt.Fprintln(stdout, id)
+	}
+	return err
+}
+
+// writeJSON は v を 1 行の JSON として書く。
+func writeJSON(w io.Writer, v any) error {
+	return json.NewEncoder(w).Encode(v)
+}
+
+// parseDuration は time.ParseDuration に日数の指定（"7d"、"1d12h"）を加えたもの。
+func parseDuration(s string) (time.Duration, error) {
+	var days int64
+	rest := s
+	if i := strings.IndexByte(s, 'd'); i >= 0 {
+		n, err := strconv.ParseInt(s[:i], 10, 64)
+		if err != nil || n < 0 || n > 100000 {
+			return 0, fmt.Errorf("%q", s)
+		}
+		days, rest = n, s[i+1:]
+	}
+	var d time.Duration
+	if rest != "" {
+		var err error
+		if d, err = time.ParseDuration(rest); err != nil {
+			return 0, err
+		}
+	}
+	d += time.Duration(days) * 24 * time.Hour
+	if d < 0 {
+		return 0, fmt.Errorf("must not be negative: %q", s)
+	}
+	return d, nil
+}
