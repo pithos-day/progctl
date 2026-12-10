@@ -475,3 +475,106 @@ func TestHookCallsProgctl(t *testing.T) {
 		t.Errorf("update from hook: %+v", r)
 	}
 }
+
+// waitAsync は progctl wait をバックグラウンドで起動し、終わるのを待つ関数を返す。
+// 返す関数は stdout と終了コードを返す。
+func (e *env) waitAsync(args ...string) func() (string, int) {
+	e.t.Helper()
+	cmd := exec.Command(bin, append([]string{"wait"}, args...)...)
+	cmd.Env = e.environ()
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		e.t.Fatal(err)
+	}
+	return func() (string, int) {
+		e.t.Helper()
+		err := cmd.Wait()
+		var ee *exec.ExitError
+		if err != nil && !errors.As(err, &ee) {
+			e.t.Fatal(err)
+		}
+		return stdout.String(), cmd.ProcessState.ExitCode()
+	}
+}
+
+func TestWait(t *testing.T) {
+	t.Run("ok", func(t *testing.T) {
+		e := newEnv(t)
+		id := e.start("--label", "w", "--total", "2")
+		done := e.waitAsync(id, "--interval", "50ms")
+		e.ok("update", id, "--inc", "2")
+		e.ok("finish", id)
+		out, code := done()
+		if code != 0 || out != id+"  ok  2/2 items (100.0%)  w\n" {
+			t.Errorf("wait = %q, exit %d", out, code)
+		}
+		// --json は get --json と同じ
+		if out, want := e.ok("wait", id, "--json"), e.ok("get", id, "--json"); out != want {
+			t.Errorf("wait --json = %q, want %q", out, want)
+		}
+	})
+
+	t.Run("fail", func(t *testing.T) {
+		e := newEnv(t)
+		id := e.start("--label", "w")
+		done := e.waitAsync(id, "--interval", "50ms")
+		e.ok("finish", id, "--status", "fail")
+		if out, code := done(); code != 4 || !strings.HasPrefix(out, id+"  fail  ") {
+			t.Errorf("wait = %q, exit %d", out, code)
+		}
+		e.code(4, "wait", id)
+	})
+
+	t.Run("stale", func(t *testing.T) {
+		e := newEnv(t)
+		cmd := exec.Command("sleep", "60")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		id := e.start("--label", "w", "--pid", fmt.Sprint(cmd.Process.Pid))
+		done := e.waitAsync(id, "--interval", "50ms")
+		cmd.Process.Kill()
+		cmd.Wait()
+		if out, code := done(); code != 5 || !strings.HasPrefix(out, id+"  stale  ") {
+			t.Errorf("wait = %q, exit %d", out, code)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		e := newEnv(t)
+		id := e.start("--label", "w")
+		begin := time.Now()
+		out, code := e.run("wait", id, "--timeout", "300ms", "--interval", "1h")
+		if elapsed := time.Since(begin); elapsed < 300*time.Millisecond || elapsed > 5*time.Second {
+			t.Errorf("wait --timeout 300ms took %v", elapsed)
+		}
+		if code != 6 || !strings.HasPrefix(out, id+"  running  ") {
+			t.Errorf("wait = %q, exit %d", out, code)
+		}
+	})
+
+	t.Run("not found", func(t *testing.T) {
+		e := newEnv(t)
+		e.code(3, "wait", "nope")
+		// 待っている間に記録が消えた場合。clean は running の記録を消さないので、ファイルを直接消す。
+		id := e.start("--label", "w")
+		done := e.waitAsync(id, "--interval", "50ms")
+		if err := os.Remove(filepath.Join(e.dir, "progctl", id+".json")); err != nil {
+			t.Fatal(err)
+		}
+		if out, code := done(); code != 3 || out != "" {
+			t.Errorf("wait = %q, exit %d", out, code)
+		}
+	})
+
+	t.Run("usage", func(t *testing.T) {
+		e := newEnv(t)
+		id := e.start("--label", "w")
+		e.code(2, "wait")
+		e.code(2, "wait", "../x")
+		e.code(2, "wait", id, "--interval", "0")
+		e.code(2, "wait", id, "--interval", "soon")
+		e.code(2, "wait", id, "--timeout", "soon")
+	})
+}
