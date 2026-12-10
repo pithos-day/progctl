@@ -22,6 +22,8 @@ progctl finish "$id"                     # 失敗したら --status fail
 progctl list                             # 実行中（stale を含む）
 progctl list --all --json
 progctl clean --older-than 7d
+
+progctl wait "$id" --timeout 1h          # 終わるまで待つ。ok なら終了コード 0
 ```
 
 | コマンド | 内容 |
@@ -32,6 +34,7 @@ progctl clean --older-than 7d
 | `get <id> [--json]` | 1 件を表示する |
 | `list [--json] [--all]` | running と stale を表示する。`--all` で ok / fail も含める |
 | `clean [--older-than <duration>]` | ok / fail / stale の記録を削除し、削除した id を出力する。duration は `30m`、`2h`、`7d`、`1d12h` など |
+| `wait <id> [--timeout <duration>] [--interval <duration>] [--json]` | ok / fail / stale になるまで待ち、最後の状態を `get` と同じ形で出力する。終了コードは下の表を参照 |
 
 ## 状態
 
@@ -58,6 +61,41 @@ f6b18c39  running  1/3 files (33.3%)  dl test  a.zip
 big1  running  1.2 GiB/3.4 GiB (36.1%)  big
 ```
 
+## wait
+
+`--interval`（既定 `1s`）ごとに記録を読んで、ok / fail / stale になるまで待ちます。duration の書式は `clean --older-than` と同じです。
+
+- `--timeout` を省略すると無期限に待ちます。`--timeout 0` なら 1 回だけ確かめます。
+- 終わったら最後の状態を 1 行で stdout に出します（`--json` なら `get --json` と同じ JSON）。timeout のときも、その時点の状態を出します。
+- 終了コードが 0 以外のときは、理由を stderr にも出します。
+- `--pid` を指定していない作業は stale にならないので、`finish` されるまで待ち続けます。
+
+## フック
+
+状態が変わるたびに、`${XDG_CONFIG_HOME:-~/.config}/progctl/hooks.d/` にある実行可能なファイルを名前順に 1 つずつ実行します。ディレクトリがなければ何もしません。実行できないファイルとディレクトリは無視します。
+
+| 環境変数 | 内容 |
+|---|---|
+| `PROGCTL_EVENT` | `start` / `update` / `finish` / `clean`（`clean` は記録を削除したとき、1 件ごと） |
+| `PROGCTL_ID` | 作業の id |
+| `PROGCTL_STATE` | 記録の状態（`running` / `ok` / `fail` / `stale`） |
+
+stdin には記録の JSON（`get --json` と同じ形）を渡します。`clean` のときは削除前の記録です。
+
+```sh
+#!/bin/sh
+# ~/.config/progctl/hooks.d/50-notify
+[ "$PROGCTL_EVENT" = finish ] || exit 0
+label=$(jq -r .label)
+notify-send "progctl: $PROGCTL_STATE" "$label"
+```
+
+- フックは本体と切り離して（新しいセッションで）バックグラウンドで実行し、本体は終了を待ちません。フックの失敗や遅さは、本体の終了コードと応答時間に影響しません。フックの stdout / stderr は捨て、作業ディレクトリは `/` にします。
+- フックはロックを外してから実行するので、フックの中から `progctl list --json` や `progctl update` を呼べます。`update` などを呼ぶとまたフックが動くので、`PROGCTL_EVENT` で絞り込んで無限に連鎖しないようにしてください。
+- 1 回の変化に対するフックは名前順に逐次実行しますが、別々の変化に対するフックは並行して動くことがあり、順番は保証しません。最新の状態が必要なら、stdin の記録よりも `progctl list --json` などで読み直してください。
+- `stale` は読み取り時に判定するので、プロセスが消えて stale になった瞬間にはフックは動きません（次の `update` / `finish` / `clean` のときに通知されます）。
+- 環境変数 `PROGCTL_NO_HOOKS` を空と `0` 以外の値（`PROGCTL_NO_HOOKS=1` など）にすると、フックを実行しません。
+
 ## 終了コード
 
 | コード | 意味 |
@@ -65,7 +103,10 @@ big1  running  1.2 GiB/3.4 GiB (36.1%)  big
 | 0 | 成功 |
 | 1 | 一般的なエラー（終わった記録の更新、既にある id など） |
 | 2 | 引数の誤り |
-| 3 | id が存在しない |
+| 3 | id が存在しない（`wait` で待っている間に削除された場合も含む） |
+| 4 | `wait`: 作業が fail で終わった |
+| 5 | `wait`: 作業が stale になった |
+| 6 | `wait`: `--timeout` までに終わらなかった |
 
 ## ライセンス
 
