@@ -201,11 +201,15 @@ func TestStale(t *testing.T) {
 			if reap {
 				cmd.Wait()
 			} else {
-				// 回収しない子プロセスはゾンビになる。ゾンビになるまで待つ。
+				// 回収しない子プロセスはゾンビになる。kill がすぐには反映されないので待つ。
 				defer cmd.Wait()
-				time.Sleep(100 * time.Millisecond)
 			}
-			got := e.list()
+			var got []record
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if got = e.list(); len(got) == 1 && got[0].State == "stale" {
+					break
+				}
+			}
 			if len(got) != 1 || got[0].State != "stale" {
 				t.Fatalf("after kill: %+v", got)
 			}
