@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pithos-day/progctl/internal/hook"
 	"github.com/pithos-day/progctl/internal/store"
 )
 
@@ -42,6 +43,10 @@ func usagef(format string, a ...any) error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == hook.RunnerArg {
+		hook.Run(os.Args[2:]) // フックの中継プロセス（内部用）
+		return
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 

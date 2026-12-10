@@ -14,7 +14,8 @@ import (
 	"time"
 )
 
-// テストはビルドしたバイナリを、一時ディレクトリを XDG_RUNTIME_DIR にして実行する。
+// テストはビルドしたバイナリを、一時ディレクトリを XDG_RUNTIME_DIR と
+// XDG_CONFIG_HOME にして実行する（利用者の本物の hooks.d を実行しないため）。
 var bin string
 
 func TestMain(m *testing.M) {
@@ -32,20 +33,30 @@ func TestMain(m *testing.M) {
 }
 
 type env struct {
-	t   *testing.T
-	dir string
+	t      *testing.T
+	dir    string // XDG_RUNTIME_DIR
+	config string // XDG_CONFIG_HOME
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	return &env{t: t, dir: t.TempDir()}
+	return &env{t: t, dir: t.TempDir(), config: t.TempDir()}
+}
+
+// environ は progctl に渡す環境変数を返す。
+func (e *env) environ() []string {
+	return append(os.Environ(),
+		"XDG_RUNTIME_DIR="+e.dir,
+		"XDG_CONFIG_HOME="+e.config,
+		"PROGCTL_NO_HOOKS=",
+	)
 }
 
 // run は progctl を実行し、stdout と終了コードを返す。
 func (e *env) run(args ...string) (string, int) {
 	e.t.Helper()
 	cmd := exec.Command(bin, args...)
-	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+e.dir)
+	cmd.Env = e.environ()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()

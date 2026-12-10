@@ -3,6 +3,10 @@
 // 記録は <dir>/<id>.json に 1 件ずつ置く。書き込みは一時ファイルに書いてから
 // rename するのでアトミックになり、読み取り側はロックを取らない。書き込み側は
 // <dir>/.lock を flock して、読み取りから rename までを直列化する。
+//
+// 記録を変更するのは commit だけで、変更のたびにフックのイベントを積む。
+// 積んだイベントはロックを外してから発火する（フックの中から progctl を
+// 呼んでもデッドロックしないように）。
 package store
 
 import (
@@ -20,6 +24,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/pithos-day/progctl/internal/hook"
 )
 
 var (
@@ -37,7 +43,8 @@ func ValidID(id string) bool {
 }
 
 type Store struct {
-	dir string
+	dir     string
+	pending []hook.Event // commit した変更。ロックを外すときにフックへ通知する
 }
 
 // Open は保存先のディレクトリを用意して Store を返す。
@@ -72,7 +79,8 @@ func (s *Store) path(id string) string {
 	return filepath.Join(s.dir, id+".json")
 }
 
-// lock は書き込み用のロックを取り、解放する関数を返す。
+// lock は書き込み用のロックを取り、解放する関数を返す。解放する関数は、
+// ロックを外した後で、ロック中に commit した変更をフックに通知する。
 // .lock は消さない（消すと別のプロセスが別の inode をロックしてしまう）。
 func (s *Store) lock() (func(), error) {
 	f, err := os.OpenFile(filepath.Join(s.dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -89,13 +97,51 @@ func (s *Store) lock() (func(), error) {
 		f.Close()
 		return nil, err
 	}
-	return func() { f.Close() }, nil
+	return func() {
+		f.Close()
+		events := s.pending
+		s.pending = nil
+		hook.Fire(s.dir, events)
+	}, nil
 }
 
-// commit は記録を変更する唯一の場所。after が nil なら削除する。
-// 呼び出し側はロックを取っておくこと。状態の変化を通知するフックは
-// ここに追加する（before は変更前、作成時は nil）。
+// commit は記録を変更する唯一の場所。after が nil なら削除する
+// （before は変更前、作成時は nil）。呼び出し側はロックを取っておくこと。
+// 成功したら、フックに通知するイベントを積む。
 func (s *Store) commit(before, after *Record) error {
+	if err := s.write(before, after); err != nil {
+		return err
+	}
+	s.queue(before, after)
+	return nil
+}
+
+// queue はフックに通知するイベントを積む。イベントの種類はファイルに書いた
+// 状態で決め、通知する記録は get --json と同じく stale への変換を反映する。
+func (s *Store) queue(before, after *Record) {
+	var name string
+	var r Record
+	switch {
+	case before == nil:
+		name, r = "start", *after
+	case after == nil:
+		name, r = "clean", *before // 削除前の記録
+	case after.State == StateRunning:
+		name, r = "update", *after
+	default:
+		name, r = "finish", *after
+	}
+	r.resolve()
+	data, err := json.Marshal(&r)
+	if err != nil {
+		return
+	}
+	s.pending = append(s.pending, hook.Event{
+		Name: name, ID: r.ID, State: r.State, Record: append(data, '\n'),
+	})
+}
+
+func (s *Store) write(before, after *Record) error {
 	if after == nil {
 		return os.Remove(s.path(before.ID))
 	}
