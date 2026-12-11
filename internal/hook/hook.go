@@ -43,9 +43,12 @@ func Dir() (string, error) {
 	return filepath.Join(cfg, "progctl", "hooks.d"), nil
 }
 
-// find は hooks.d にある実行可能な通常ファイルを名前順に返す。
+// xOK は access(2) の X_OK（実行できるかを調べる）。
+const xOK = 0x1
+
+// executableHooks は hooks.d にある実行可能な通常ファイルを名前順に返す。
 // ディレクトリがなければ空を返す。
-func find() []string {
+func executableHooks() []string {
 	dir, err := Dir()
 	if err != nil {
 		return nil
@@ -61,7 +64,7 @@ func find() []string {
 		if err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
-		if syscall.Access(p, 0x1 /* X_OK */) != nil {
+		if syscall.Access(p, xOK) != nil {
 			continue
 		}
 		paths = append(paths, p)
@@ -76,7 +79,7 @@ func Fire(tmpDir string, events []Event) {
 	if len(events) == 0 || Disabled() {
 		return
 	}
-	paths := find()
+	paths := executableHooks()
 	if len(paths) == 0 {
 		return
 	}
@@ -124,6 +127,8 @@ func spawn(exe, tmpDir string, paths []string, ev Event) {
 // 環境変数は親から引き継いだものをそのまま渡す。
 func Run(paths []string) {
 	data, _ := io.ReadAll(os.Stdin)
+	// paths は executableHooks が名前順に並べたものだが、中継プロセスの引数として
+	// 外から渡ってくるので、実行順を保証するためにここでも並べ直す。
 	sort.Strings(paths)
 	for _, p := range paths {
 		cmd := exec.Command(p)

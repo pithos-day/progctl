@@ -157,12 +157,15 @@ func (o *optInt) Set(s string) error {
 	return nil
 }
 
-// pid は --pid の値を 1 以上の pid として返す。指定されていなければ nil。
-func (o *optInt) pid() (*int, error) {
+// maxPID は Linux の pid_max の上限（PID_MAX_LIMIT = 4194304）。
+const maxPID = 1 << 22
+
+// pidFlag は --pid の値を 1 以上の pid として返す。指定されていなければ nil。
+func pidFlag(o optInt) (*int, error) {
 	if o.v == nil {
 		return nil, nil
 	}
-	if *o.v < 1 || *o.v > 1<<22 {
+	if *o.v < 1 || *o.v > maxPID {
 		return nil, usagef("invalid --pid: %d", *o.v)
 	}
 	p := int(*o.v)
@@ -204,7 +207,7 @@ func cmdStart(args []string, stdout io.Writer) error {
 	if *id != "" && !store.ValidID(*id) {
 		return store.ErrInvalidID
 	}
-	p, err := pid.pid()
+	p, err := pidFlag(pid)
 	if err != nil {
 		return err
 	}
@@ -240,7 +243,7 @@ func cmdUpdate(args []string, stdout io.Writer) error {
 	if fs.NFlag() == 0 {
 		return usagef("nothing to update (use --done, --inc, --total, --pid or --message)")
 	}
-	p, err := pid.pid()
+	p, err := pidFlag(pid)
 	if err != nil {
 		return err
 	}
@@ -382,33 +385,46 @@ func cmdWait(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var r *store.Record
-	for {
-		if r, err = s.Get(id); err != nil {
-			return err // 待っている間に clean された場合も ErrNotFound（3）
-		}
-		if r.State != store.StateRunning {
-			break
-		}
-		wait := interval
-		if !deadline.IsZero() {
-			left := time.Until(deadline)
-			if left <= 0 {
-				break
-			}
-			wait = min(wait, left)
-		}
-		time.Sleep(wait)
-	}
-
-	if *asJSON {
-		err = writeJSON(stdout, r)
-	} else {
-		fmt.Fprintln(stdout, formatLine(r))
-	}
+	r, err := pollUntilDone(s, id, interval, deadline)
 	if err != nil {
 		return err
 	}
+
+	if *asJSON {
+		if err := writeJSON(stdout, r); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintln(stdout, formatLine(r))
+	}
+	return waitResult(id, r)
+}
+
+// pollUntilDone は記録が running でなくなるか deadline を過ぎるまで interval ごとに読み直す。
+// deadline がゼロなら無期限に待つ。返す記録は最後に読んだもの（期限切れなら running のまま）。
+func pollUntilDone(s *store.Store, id string, interval time.Duration, deadline time.Time) (*store.Record, error) {
+	for {
+		r, err := s.Get(id)
+		if err != nil {
+			return nil, err // 待っている間に clean された場合も ErrNotFound（3）
+		}
+		if r.State != store.StateRunning {
+			return r, nil
+		}
+		sleepFor := interval
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
+				return r, nil // 期限切れ。waitResult でタイムアウトになる
+			}
+			sleepFor = min(sleepFor, left)
+		}
+		time.Sleep(sleepFor)
+	}
+}
+
+// waitResult は wait が最後に読んだ記録の状態から、wait の結果（終了コード）を決める。
+func waitResult(id string, r *store.Record) error {
 	switch r.State {
 	case store.StateOK:
 		return nil
@@ -416,7 +432,7 @@ func cmdWait(args []string, stdout io.Writer) error {
 		return exitCodeError{exitFail, id + ": finished with fail"}
 	case store.StateStale:
 		return exitCodeError{exitStale, id + ": stale (the process is gone)"}
-	default:
+	default: // StateRunning: --timeout までに終わらなかった
 		return exitCodeError{exitTimeout, id + ": timed out"}
 	}
 }
@@ -425,6 +441,10 @@ func cmdWait(args []string, stdout io.Writer) error {
 func writeJSON(w io.Writer, v any) error {
 	return json.NewEncoder(w).Encode(v)
 }
+
+// maxDays は日数の指定の上限。time.Duration（int64 のナノ秒、約 106751 日）が
+// 溢れない範囲に収める。
+const maxDays = 100000
 
 // parseDuration は time.ParseDuration に日数の指定（"7d"、"1d12h"）を加えたもの。
 func parseDuration(s string) (time.Duration, error) {
@@ -435,7 +455,7 @@ func parseDuration(s string) (time.Duration, error) {
 	rest := s
 	if i := strings.IndexByte(s, 'd'); i >= 0 {
 		n, err := strconv.ParseInt(s[:i], 10, 64)
-		if err != nil || n < 0 || n > 100000 {
+		if err != nil || n < 0 || n > maxDays {
 			return 0, fmt.Errorf("%q", s)
 		}
 		days, rest = n, s[i+1:]

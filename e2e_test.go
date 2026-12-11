@@ -80,7 +80,7 @@ func (e *env) run(args ...string) (string, int) {
 func (e *env) ok(args ...string) string {
 	e.t.Helper()
 	out, code := e.run(args...)
-	if code != 0 {
+	if code != exitOK {
 		e.t.Fatalf("progctl %v: exit %d", args, code)
 	}
 	return out
@@ -106,6 +106,19 @@ type record struct {
 	StartedAt  string   `json:"started_at"`
 	UpdatedAt  string   `json:"updated_at"`
 	FinishedAt *string  `json:"finished_at"`
+}
+
+// show はポインタの指す値を表示用の文字列にする。nil なら "null"。
+func show[T any](p *T) string {
+	if p == nil {
+		return "null"
+	}
+	return fmt.Sprintf("%v", *p)
+}
+
+// recordPath は id の記録ファイルのパスを返す。
+func (e *env) recordPath(id string) string {
+	return filepath.Join(e.dir, "progctl", id+".json")
 }
 
 func (e *env) get(id string) record {
@@ -141,14 +154,32 @@ func TestFlow(t *testing.T) {
 	e.ok("update", id, "--done", "1")
 	e.ok("update", id, "--inc", "2", "--message", "c.zip")
 	r := e.get(id)
-	if r.State != "running" || r.Done != 3 || *r.Percentage != 75 || *r.Message != "c.zip" || r.PID != nil {
-		t.Errorf("after update: %+v", r)
+	if r.State != "running" {
+		t.Errorf("after update: state = %q, want running", r.State)
+	}
+	if r.Done != 3 {
+		t.Errorf("after update: done = %d, want 3", r.Done)
+	}
+	if r.Percentage == nil || *r.Percentage != 75 {
+		t.Errorf("after update: percentage = %s, want 75", show(r.Percentage))
+	}
+	if r.Message == nil || *r.Message != "c.zip" {
+		t.Errorf("after update: message = %s, want c.zip", show(r.Message))
+	}
+	if r.PID != nil {
+		t.Errorf("after update: pid = %d, want null", *r.PID)
 	}
 
 	e.ok("finish", id)
 	r = e.get(id)
-	if r.State != "ok" || r.FinishedAt == nil || *r.Message != "c.zip" {
-		t.Errorf("after finish: %+v", r)
+	if r.State != "ok" {
+		t.Errorf("after finish: state = %q, want ok", r.State)
+	}
+	if r.FinishedAt == nil {
+		t.Errorf("after finish: finished_at = null")
+	}
+	if r.Message == nil || *r.Message != "c.zip" {
+		t.Errorf("after finish: message = %s, want c.zip", show(r.Message))
 	}
 	if got := e.list(); len(got) != 0 {
 		t.Errorf("list without --all = %+v", got)
@@ -165,8 +196,17 @@ func TestUnknownTotalAndLateTotal(t *testing.T) {
 	e := newEnv(t)
 	id := e.start("--label", "x", "--id", "job-1")
 	r := e.get(id)
-	if id != "job-1" || r.Total != nil || r.Percentage != nil || r.Unit != "items" {
-		t.Errorf("unknown total: %+v", r)
+	if id != "job-1" {
+		t.Errorf("unknown total: id = %q, want job-1", id)
+	}
+	if r.Total != nil {
+		t.Errorf("unknown total: total = %d, want null", *r.Total)
+	}
+	if r.Percentage != nil {
+		t.Errorf("unknown total: percentage = %v, want null", *r.Percentage)
+	}
+	if r.Unit != "items" {
+		t.Errorf("unknown total: unit = %q, want items", r.Unit)
 	}
 	e.ok("update", id, "--done", "30", "--total", "20")
 	if r := e.get(id); *r.Total != 20 || *r.Percentage != 100 {
@@ -217,11 +257,10 @@ func TestStale(t *testing.T) {
 				defer cmd.Wait()
 			}
 			var got []record
-			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-				if got = e.list(); len(got) == 1 && got[0].State == "stale" {
-					break
-				}
-			}
+			eventually(5*time.Second, func() bool {
+				got = e.list()
+				return len(got) == 1 && got[0].State == "stale"
+			})
 			if len(got) != 1 || got[0].State != "stale" {
 				t.Fatalf("after kill: %+v", got)
 			}
@@ -244,14 +283,19 @@ func TestPIDReuse(t *testing.T) {
 		t.Fatalf("own pid: %+v", r)
 	}
 	// 同じ pid の別のプロセスに見せかけるため、記録された開始時刻を書き換える。
-	path := filepath.Join(e.dir, "progctl", id+".json")
+	path := e.recordPath(id)
 	var raw map[string]any
-	data, _ := os.ReadFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
 	raw["pid_start"] = raw["pid_start"].(float64) + 1
-	data, _ = json.Marshal(raw)
+	if data, err = json.Marshal(raw); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -297,22 +341,22 @@ func TestErrors(t *testing.T) {
 	id := e.start("--label", "x", "--id", "dup")
 	e.ok("finish", id)
 
-	e.code(1, "update", id, "--inc", "1")             // 終わった記録の更新
-	e.code(1, "finish", id)                           // 終わった記録の finish
-	e.code(1, "start", "--label", "x", "--id", "dup") // 既にある id
-	e.code(3, "get", "nope")
-	e.code(3, "update", "nope", "--inc", "1")
-	e.code(2, "start", "--label", "x", "--id", "../x")
-	e.code(2, "get", "../x")
-	e.code(2, "start")                                  // --label がない
-	e.code(2, "start", "--label", "x", "--total", "-1") // 負の値
-	e.code(2, "start", "--label", "x", "--pid", "0")
-	e.code(2, "update", id) // 何も指定していない
-	e.code(2, "update", id, "--done", "1", "--inc", "1")
-	e.code(2, "finish", id, "--status", "maybe")
-	e.code(2, "clean", "--older-than", "soon")
-	e.code(2, "get")
-	e.code(2, "frobnicate")
+	e.code(exitError, "update", id, "--inc", "1")             // 終わった記録の更新
+	e.code(exitError, "finish", id)                           // 終わった記録の finish
+	e.code(exitError, "start", "--label", "x", "--id", "dup") // 既にある id
+	e.code(exitNotFound, "get", "nope")
+	e.code(exitNotFound, "update", "nope", "--inc", "1")
+	e.code(exitUsage, "start", "--label", "x", "--id", "../x")
+	e.code(exitUsage, "get", "../x")
+	e.code(exitUsage, "start")                                  // --label がない
+	e.code(exitUsage, "start", "--label", "x", "--total", "-1") // 負の値
+	e.code(exitUsage, "start", "--label", "x", "--pid", "0")
+	e.code(exitUsage, "update", id) // 何も指定していない
+	e.code(exitUsage, "update", id, "--done", "1", "--inc", "1")
+	e.code(exitUsage, "finish", id, "--status", "maybe")
+	e.code(exitUsage, "clean", "--older-than", "soon")
+	e.code(exitUsage, "get")
+	e.code(exitUsage, "frobnicate")
 }
 
 func TestParseDuration(t *testing.T) {
@@ -357,16 +401,30 @@ func (e *env) hook(name, script string) {
 	}
 }
 
+// eventually は cond が true を返すまで、timeout を上限に 20ms ごとに呼び直す。
+// 期限内に true になったかを返す。
+func eventually(timeout time.Duration, cond func() bool) bool {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+	}
+	return false
+}
+
 // waitFile は path ができるまでポーリングで待ち、中身を返す。
 func waitFile(t *testing.T, path string) string {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if data, err := os.ReadFile(path); err == nil {
-			return string(data)
-		}
+	var data []byte
+	created := eventually(10*time.Second, func() bool {
+		var err error
+		data, err = os.ReadFile(path)
+		return err == nil
+	})
+	if !created {
+		t.Fatalf("%s was not created", path)
 	}
-	t.Fatalf("%s was not created", path)
-	return ""
+	return string(data)
 }
 
 func TestHooks(t *testing.T) {
@@ -443,7 +501,7 @@ func TestHooksDoNotBlock(t *testing.T) {
 	id := e.start("--label", "x")
 	e.ok("update", id, "--inc", "1")
 	e.ok("finish", id)
-	e.code(1, "finish", id) // フックがあっても既存のエラーの終了コードは変わらない
+	e.code(exitError, "finish", id) // フックがあっても既存のエラーの終了コードは変わらない
 	if elapsed := time.Since(begin); elapsed > time.Second {
 		t.Errorf("commands took %v with a slow hook", elapsed)
 	}
@@ -510,7 +568,7 @@ func TestWait(t *testing.T) {
 		e.ok("update", id, "--inc", "2")
 		e.ok("finish", id)
 		out, code := done()
-		if code != 0 || out != id+"  ok  2/2 items (100.0%)  w\n" {
+		if code != exitOK || out != id+"  ok  2/2 items (100.0%)  w\n" {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 		// --json は get --json と同じ
@@ -524,10 +582,10 @@ func TestWait(t *testing.T) {
 		id := e.start("--label", "w")
 		done := e.waitAsync(id, "--interval", "50ms")
 		e.ok("finish", id, "--status", "fail")
-		if out, code := done(); code != 4 || !strings.HasPrefix(out, id+"  fail  ") {
+		if out, code := done(); code != exitFail || !strings.HasPrefix(out, id+"  fail  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
-		e.code(4, "wait", id)
+		e.code(exitFail, "wait", id)
 	})
 
 	t.Run("stale", func(t *testing.T) {
@@ -540,7 +598,7 @@ func TestWait(t *testing.T) {
 		done := e.waitAsync(id, "--interval", "50ms")
 		cmd.Process.Kill()
 		cmd.Wait()
-		if out, code := done(); code != 5 || !strings.HasPrefix(out, id+"  stale  ") {
+		if out, code := done(); code != exitStale || !strings.HasPrefix(out, id+"  stale  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
@@ -553,21 +611,21 @@ func TestWait(t *testing.T) {
 		if elapsed := time.Since(begin); elapsed < 300*time.Millisecond || elapsed > 5*time.Second {
 			t.Errorf("wait --timeout 300ms took %v", elapsed)
 		}
-		if code != 6 || !strings.HasPrefix(out, id+"  running  ") {
+		if code != exitTimeout || !strings.HasPrefix(out, id+"  running  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
 
 	t.Run("not found", func(t *testing.T) {
 		e := newEnv(t)
-		e.code(3, "wait", "nope")
+		e.code(exitNotFound, "wait", "nope")
 		// 待っている間に記録が消えた場合。clean は running の記録を消さないので、ファイルを直接消す。
 		id := e.start("--label", "w")
 		done := e.waitAsync(id, "--interval", "50ms")
-		if err := os.Remove(filepath.Join(e.dir, "progctl", id+".json")); err != nil {
+		if err := os.Remove(e.recordPath(id)); err != nil {
 			t.Fatal(err)
 		}
-		if out, code := done(); code != 3 || out != "" {
+		if out, code := done(); code != exitNotFound || out != "" {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
@@ -575,10 +633,10 @@ func TestWait(t *testing.T) {
 	t.Run("usage", func(t *testing.T) {
 		e := newEnv(t)
 		id := e.start("--label", "w")
-		e.code(2, "wait")
-		e.code(2, "wait", "../x")
-		e.code(2, "wait", id, "--interval", "0")
-		e.code(2, "wait", id, "--interval", "soon")
-		e.code(2, "wait", id, "--timeout", "soon")
+		e.code(exitUsage, "wait")
+		e.code(exitUsage, "wait", "../x")
+		e.code(exitUsage, "wait", id, "--interval", "0")
+		e.code(exitUsage, "wait", id, "--interval", "soon")
+		e.code(exitUsage, "wait", id, "--timeout", "soon")
 	})
 }

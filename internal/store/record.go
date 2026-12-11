@@ -60,9 +60,9 @@ func (r *Record) setPID(pid int) {
 	r.PIDStart = &start
 }
 
-// resolve は読み取り時の状態を反映する。running なのに登録した pid の
-// プロセスが生きていなければ stale にする。get / list / clean はすべてこれを通す。
-func (r *Record) resolve() {
+// markStaleIfGone は、running なのに登録した pid のプロセスが生きていなければ stale にする。
+// get / list / clean はすべてこれを通す。
+func (r *Record) markStaleIfGone() {
 	if r.State != StateRunning || r.PID == nil {
 		return
 	}
