@@ -401,17 +401,18 @@ func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
 	}
 	removed := []string{}
 	for _, r := range recs {
-		ref := r.UpdatedAt
+		endedAt := r.UpdatedAt
 		switch r.State {
 		case StateOK, StateFail:
 			if r.FinishedAt != nil {
-				ref = *r.FinishedAt
+				endedAt = *r.FinishedAt
 			}
 		case StateStale:
+			// 終了時刻がないので、最後の更新を終わった時刻とみなす（endedAt は UpdatedAt のまま）
 		default:
-			continue
+			continue // running（と未知の状態）の記録は削除しない
 		}
-		if olderThan > 0 && time.Since(ref) < olderThan {
+		if olderThan > 0 && time.Since(endedAt) < olderThan {
 			continue
 		}
 		if err := s.remove(r); err != nil && !errors.Is(err, fs.ErrNotExist) {
