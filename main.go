@@ -387,9 +387,11 @@ func cmdWait(args []string, stdout io.Writer) error {
 	}
 	var r *store.Record
 	for {
-		if r, err = s.Get(id); err != nil {
+		got, err := s.Get(id)
+		if err != nil {
 			return err // 待っている間に clean された場合も ErrNotFound（3）
 		}
+		r = got
 		if r.State != store.StateRunning {
 			break
 		}
@@ -405,12 +407,11 @@ func cmdWait(args []string, stdout io.Writer) error {
 	}
 
 	if *asJSON {
-		err = writeJSON(stdout, r)
+		if err := writeJSON(stdout, r); err != nil {
+			return err
+		}
 	} else {
 		fmt.Fprintln(stdout, formatLine(r))
-	}
-	if err != nil {
-		return err
 	}
 	switch r.State {
 	case store.StateOK:
