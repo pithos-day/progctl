@@ -139,7 +139,7 @@ func (s *Store) remove(r *Record) error {
 // queue はフックに通知するイベントを積む。通知する記録は get --json と同じく
 // stale への変換を反映する（r はコピーなので、呼び出し側の記録は変えない）。
 func (s *Store) queue(name string, r Record) {
-	r.resolve()
+	r.markStaleIfGone()
 	data, err := json.Marshal(&r)
 	if err != nil {
 		return
@@ -315,7 +315,7 @@ func (s *Store) modify(id string, change func(*Record)) (*Record, error) {
 	if err := s.commit(before, &after); err != nil {
 		return nil, err
 	}
-	after.resolve()
+	after.markStaleIfGone()
 	return &after, nil
 }
 
@@ -327,7 +327,7 @@ func (s *Store) Get(id string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.resolve()
+	r.markStaleIfGone()
 	return r, nil
 }
 
@@ -365,7 +365,7 @@ func (s *Store) readAll() ([]*Record, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.resolve()
+		r.markStaleIfGone()
 		recs = append(recs, r)
 	}
 	sort.Slice(recs, func(i, j int) bool {
