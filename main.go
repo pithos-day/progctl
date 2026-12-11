@@ -393,15 +393,15 @@ func cmdWait(args []string, stdout io.Writer) error {
 		if r.State != store.StateRunning {
 			break
 		}
-		wait := interval
+		sleepFor := interval
 		if !deadline.IsZero() {
 			left := time.Until(deadline)
 			if left <= 0 {
 				break // 期限切れ。r は running のまま下の switch でタイムアウトになる
 			}
-			wait = min(wait, left)
+			sleepFor = min(sleepFor, left)
 		}
-		time.Sleep(wait)
+		time.Sleep(sleepFor)
 	}
 
 	if *asJSON {
