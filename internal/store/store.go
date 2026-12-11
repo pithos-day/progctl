@@ -346,7 +346,7 @@ func (s *Store) List(all bool) ([]*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []*Record{}
+	out := []*Record{} // list --json で、記録がないときに null でなく [] を出す
 	for _, r := range recs {
 		if all || r.State == StateRunning || r.State == StateStale {
 			out = append(out, r)
@@ -399,7 +399,7 @@ func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	removed := []string{}
+	var removed []string
 	for _, r := range recs {
 		endedAt := r.UpdatedAt
 		switch r.State {
