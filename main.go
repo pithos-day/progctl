@@ -157,12 +157,15 @@ func (o *optInt) Set(s string) error {
 	return nil
 }
 
-// pid は --pid の値を 1 以上の pid として返す。指定されていなければ nil。
-func (o *optInt) pid() (*int, error) {
+// maxPID は Linux の pid_max の上限（PID_MAX_LIMIT = 4194304）。
+const maxPID = 1 << 22
+
+// pidFlag は --pid の値を 1 以上の pid として返す。指定されていなければ nil。
+func pidFlag(o optInt) (*int, error) {
 	if o.v == nil {
 		return nil, nil
 	}
-	if *o.v < 1 || *o.v > 1<<22 {
+	if *o.v < 1 || *o.v > maxPID {
 		return nil, usagef("invalid --pid: %d", *o.v)
 	}
 	p := int(*o.v)
@@ -204,7 +207,7 @@ func cmdStart(args []string, stdout io.Writer) error {
 	if *id != "" && !store.ValidID(*id) {
 		return store.ErrInvalidID
 	}
-	p, err := pid.pid()
+	p, err := pidFlag(pid)
 	if err != nil {
 		return err
 	}
@@ -240,7 +243,7 @@ func cmdUpdate(args []string, stdout io.Writer) error {
 	if fs.NFlag() == 0 {
 		return usagef("nothing to update (use --done, --inc, --total, --pid or --message)")
 	}
-	p, err := pid.pid()
+	p, err := pidFlag(pid)
 	if err != nil {
 		return err
 	}
