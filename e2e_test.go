@@ -108,6 +108,14 @@ type record struct {
 	FinishedAt *string  `json:"finished_at"`
 }
 
+// show はポインタの指す値を表示用の文字列にする。nil なら "null"。
+func show[T any](p *T) string {
+	if p == nil {
+		return "null"
+	}
+	return fmt.Sprintf("%v", *p)
+}
+
 func (e *env) get(id string) record {
 	e.t.Helper()
 	var r record
@@ -141,14 +149,32 @@ func TestFlow(t *testing.T) {
 	e.ok("update", id, "--done", "1")
 	e.ok("update", id, "--inc", "2", "--message", "c.zip")
 	r := e.get(id)
-	if r.State != "running" || r.Done != 3 || *r.Percentage != 75 || *r.Message != "c.zip" || r.PID != nil {
-		t.Errorf("after update: %+v", r)
+	if r.State != "running" {
+		t.Errorf("after update: state = %q, want running", r.State)
+	}
+	if r.Done != 3 {
+		t.Errorf("after update: done = %d, want 3", r.Done)
+	}
+	if r.Percentage == nil || *r.Percentage != 75 {
+		t.Errorf("after update: percentage = %s, want 75", show(r.Percentage))
+	}
+	if r.Message == nil || *r.Message != "c.zip" {
+		t.Errorf("after update: message = %s, want c.zip", show(r.Message))
+	}
+	if r.PID != nil {
+		t.Errorf("after update: pid = %d, want null", *r.PID)
 	}
 
 	e.ok("finish", id)
 	r = e.get(id)
-	if r.State != "ok" || r.FinishedAt == nil || *r.Message != "c.zip" {
-		t.Errorf("after finish: %+v", r)
+	if r.State != "ok" {
+		t.Errorf("after finish: state = %q, want ok", r.State)
+	}
+	if r.FinishedAt == nil {
+		t.Errorf("after finish: finished_at = null")
+	}
+	if r.Message == nil || *r.Message != "c.zip" {
+		t.Errorf("after finish: message = %s, want c.zip", show(r.Message))
 	}
 	if got := e.list(); len(got) != 0 {
 		t.Errorf("list without --all = %+v", got)
@@ -165,8 +191,17 @@ func TestUnknownTotalAndLateTotal(t *testing.T) {
 	e := newEnv(t)
 	id := e.start("--label", "x", "--id", "job-1")
 	r := e.get(id)
-	if id != "job-1" || r.Total != nil || r.Percentage != nil || r.Unit != "items" {
-		t.Errorf("unknown total: %+v", r)
+	if id != "job-1" {
+		t.Errorf("unknown total: id = %q, want job-1", id)
+	}
+	if r.Total != nil {
+		t.Errorf("unknown total: total = %d, want null", *r.Total)
+	}
+	if r.Percentage != nil {
+		t.Errorf("unknown total: percentage = %v, want null", *r.Percentage)
+	}
+	if r.Unit != "items" {
+		t.Errorf("unknown total: unit = %q, want items", r.Unit)
 	}
 	e.ok("update", id, "--done", "30", "--total", "20")
 	if r := e.get(id); *r.Total != 20 || *r.Percentage != 100 {
