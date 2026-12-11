@@ -252,11 +252,10 @@ func TestStale(t *testing.T) {
 				defer cmd.Wait()
 			}
 			var got []record
-			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-				if got = e.list(); len(got) == 1 && got[0].State == "stale" {
-					break
-				}
-			}
+			eventually(5*time.Second, func() bool {
+				got = e.list()
+				return len(got) == 1 && got[0].State == "stale"
+			})
 			if len(got) != 1 || got[0].State != "stale" {
 				t.Fatalf("after kill: %+v", got)
 			}
@@ -392,16 +391,30 @@ func (e *env) hook(name, script string) {
 	}
 }
 
+// eventually は cond が true を返すまで、timeout を上限に 20ms ごとに呼び直す。
+// 期限内に true になったかを返す。
+func eventually(timeout time.Duration, cond func() bool) bool {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if cond() {
+			return true
+		}
+	}
+	return false
+}
+
 // waitFile は path ができるまでポーリングで待ち、中身を返す。
 func waitFile(t *testing.T, path string) string {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if data, err := os.ReadFile(path); err == nil {
-			return string(data)
-		}
+	var data []byte
+	created := eventually(10*time.Second, func() bool {
+		var err error
+		data, err = os.ReadFile(path)
+		return err == nil
+	})
+	if !created {
+		t.Fatalf("%s was not created", path)
 	}
-	t.Fatalf("%s was not created", path)
-	return ""
+	return string(data)
 }
 
 func TestHooks(t *testing.T) {
