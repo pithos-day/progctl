@@ -116,6 +116,11 @@ func show[T any](p *T) string {
 	return fmt.Sprintf("%v", *p)
 }
 
+// recordPath は id の記録ファイルのパスを返す。
+func (e *env) recordPath(id string) string {
+	return filepath.Join(e.dir, "progctl", id+".json")
+}
+
 func (e *env) get(id string) record {
 	e.t.Helper()
 	var r record
@@ -278,7 +283,7 @@ func TestPIDReuse(t *testing.T) {
 		t.Fatalf("own pid: %+v", r)
 	}
 	// 同じ pid の別のプロセスに見せかけるため、記録された開始時刻を書き換える。
-	path := filepath.Join(e.dir, "progctl", id+".json")
+	path := e.recordPath(id)
 	var raw map[string]any
 	data, _ := os.ReadFile(path)
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -612,7 +617,7 @@ func TestWait(t *testing.T) {
 		// 待っている間に記録が消えた場合。clean は running の記録を消さないので、ファイルを直接消す。
 		id := e.start("--label", "w")
 		done := e.waitAsync(id, "--interval", "50ms")
-		if err := os.Remove(filepath.Join(e.dir, "progctl", id+".json")); err != nil {
+		if err := os.Remove(e.recordPath(id)); err != nil {
 			t.Fatal(err)
 		}
 		if out, code := done(); code != exitNotFound || out != "" {
