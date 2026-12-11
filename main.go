@@ -442,6 +442,10 @@ func writeJSON(w io.Writer, v any) error {
 	return json.NewEncoder(w).Encode(v)
 }
 
+// maxDays は日数の指定の上限。time.Duration（int64 のナノ秒、約 106751 日）が
+// 溢れない範囲に収める。
+const maxDays = 100000
+
 // parseDuration は time.ParseDuration に日数の指定（"7d"、"1d12h"）を加えたもの。
 func parseDuration(s string) (time.Duration, error) {
 	if s == "" {
@@ -451,7 +455,7 @@ func parseDuration(s string) (time.Duration, error) {
 	rest := s
 	if i := strings.IndexByte(s, 'd'); i >= 0 {
 		n, err := strconv.ParseInt(s[:i], 10, 64)
-		if err != nil || n < 0 || n > 100000 {
+		if err != nil || n < 0 || n > maxDays {
 			return 0, fmt.Errorf("%q", s)
 		}
 		days, rest = n, s[i+1:]
