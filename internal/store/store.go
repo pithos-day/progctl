@@ -4,7 +4,8 @@
 // rename するのでアトミックになり、読み取り側はロックを取らない。書き込み側は
 // <dir>/.lock を flock して、読み取りから rename までを直列化する。
 //
-// 記録を変更するのは commit だけで、変更のたびにフックのイベントを積む。
+// 記録を作成・更新するのは commit、削除するのは remove だけで、変更のたびに
+// フックのイベントを積む。
 // 積んだイベントはロックを外してから発火する（フックの中から progctl を
 // 呼んでもデッドロックしないように）。
 package store
@@ -44,7 +45,7 @@ func ValidID(id string) bool {
 
 type Store struct {
 	dir     string
-	pending []hook.Event // commit した変更。ロックを外すときにフックへ通知する
+	pending []hook.Event // commit / remove した変更。ロックを外すときにフックへ通知する
 }
 
 // Open は保存先のディレクトリを用意して Store を返す。
@@ -80,7 +81,7 @@ func (s *Store) path(id string) string {
 }
 
 // lock は書き込み用のロックを取り、解放する関数を返す。解放する関数は、
-// ロックを外した後で、ロック中に commit した変更をフックに通知する。
+// ロックを外した後で、ロック中に commit / remove した変更をフックに通知する。
 // .lock は消さない（消すと別のプロセスが別の inode をロックしてしまう）。
 func (s *Store) lock() (func(), error) {
 	f, err := os.OpenFile(filepath.Join(s.dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
@@ -105,36 +106,39 @@ func (s *Store) lock() (func(), error) {
 	}, nil
 }
 
-// commit は記録を変更する唯一の場所。after が nil なら削除する
-// （before は変更前、作成時は nil）。呼び出し側はロックを取っておくこと。
+// commit は記録を作成・更新する唯一の場所（削除は remove）。before は変更前の
+// 記録で、作成時は nil。呼び出し側はロックを取っておくこと。
 // 保存の前に、done と total から進捗率を計算し直す。
-// 成功したら、フックに通知するイベントを積む。
+// 成功したら、フックに通知するイベントを積む。イベントの種類はファイルに書いた状態で決める。
 func (s *Store) commit(before, after *Record) error {
-	if after != nil {
-		after.Percentage = percentage(after.Done, after.Total)
-	}
-	if err := s.write(before, after); err != nil {
+	after.Percentage = percentage(after.Done, after.Total)
+	if err := s.write(after); err != nil {
 		return err
 	}
-	s.queue(before, after)
+	switch {
+	case before == nil:
+		s.queue("start", *after)
+	case after.State == StateRunning:
+		s.queue("update", *after)
+	default:
+		s.queue("finish", *after)
+	}
 	return nil
 }
 
-// queue はフックに通知するイベントを積む。イベントの種類はファイルに書いた
-// 状態で決め、通知する記録は get --json と同じく stale への変換を反映する。
-func (s *Store) queue(before, after *Record) {
-	var name string
-	var r Record
-	switch {
-	case before == nil:
-		name, r = "start", *after
-	case after == nil:
-		name, r = "clean", *before // 削除前の記録
-	case after.State == StateRunning:
-		name, r = "update", *after
-	default:
-		name, r = "finish", *after
+// remove は記録を削除する唯一の場所。呼び出し側はロックを取っておくこと。
+// 成功したら、削除前の記録で clean のイベントを積む。
+func (s *Store) remove(r *Record) error {
+	if err := os.Remove(s.path(r.ID)); err != nil {
+		return err
 	}
+	s.queue("clean", *r)
+	return nil
+}
+
+// queue はフックに通知するイベントを積む。通知する記録は get --json と同じく
+// stale への変換を反映する（r はコピーなので、呼び出し側の記録は変えない）。
+func (s *Store) queue(name string, r Record) {
 	r.resolve()
 	data, err := json.Marshal(&r)
 	if err != nil {
@@ -145,11 +149,9 @@ func (s *Store) queue(before, after *Record) {
 	})
 }
 
-func (s *Store) write(before, after *Record) error {
-	if after == nil {
-		return os.Remove(s.path(before.ID))
-	}
-	data, err := json.MarshalIndent(after, "", "  ")
+// write は記録を一時ファイルに書いてから rename する。
+func (s *Store) write(r *Record) error {
+	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -171,7 +173,7 @@ func (s *Store) write(before, after *Record) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.path(after.ID))
+	return os.Rename(tmp.Name(), s.path(r.ID))
 }
 
 // read はファイルの内容をそのまま返す（stale への変換はしない）。
@@ -383,7 +385,7 @@ func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer unlockAndNotify() // ロックを外してから、commit した変更をフックに通知する
+	defer unlockAndNotify() // ロックを外してから、remove した変更をフックに通知する
 
 	recs, err := s.readAll()
 	if err != nil {
@@ -404,7 +406,7 @@ func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
 		if olderThan > 0 && time.Since(ref) < olderThan {
 			continue
 		}
-		if err := s.commit(r, nil); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := s.remove(r); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return removed, err
 		}
 		removed = append(removed, r.ID)
