@@ -285,12 +285,17 @@ func TestPIDReuse(t *testing.T) {
 	// 同じ pid の別のプロセスに見せかけるため、記録された開始時刻を書き換える。
 	path := e.recordPath(id)
 	var raw map[string]any
-	data, _ := os.ReadFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
 	}
 	raw["pid_start"] = raw["pid_start"].(float64) + 1
-	data, _ = json.Marshal(raw)
+	if data, err = json.Marshal(raw); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
