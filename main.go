@@ -394,7 +394,7 @@ func cmdWait(args []string, stdout io.Writer) error {
 		if !deadline.IsZero() {
 			left := time.Until(deadline)
 			if left <= 0 {
-				break
+				break // 期限切れ。r は running のまま下の switch でタイムアウトになる
 			}
 			wait = min(wait, left)
 		}
@@ -416,7 +416,7 @@ func cmdWait(args []string, stdout io.Writer) error {
 		return exitCodeError{exitFail, id + ": finished with fail"}
 	case store.StateStale:
 		return exitCodeError{exitStale, id + ": stale (the process is gone)"}
-	default:
+	default: // StateRunning: --timeout までに終わらなかった
 		return exitCodeError{exitTimeout, id + ": timed out"}
 	}
 }
