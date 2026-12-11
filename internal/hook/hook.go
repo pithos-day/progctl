@@ -127,6 +127,8 @@ func spawn(exe, tmpDir string, paths []string, ev Event) {
 // 環境変数は親から引き継いだものをそのまま渡す。
 func Run(paths []string) {
 	data, _ := io.ReadAll(os.Stdin)
+	// paths は executableHooks が名前順に並べたものだが、中継プロセスの引数として
+	// 外から渡ってくるので、実行順を保証するためにここでも並べ直す。
 	sort.Strings(paths)
 	for _, p := range paths {
 		cmd := exec.Command(p)
