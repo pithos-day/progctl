@@ -107,8 +107,12 @@ func (s *Store) lock() (func(), error) {
 
 // commit は記録を変更する唯一の場所。after が nil なら削除する
 // （before は変更前、作成時は nil）。呼び出し側はロックを取っておくこと。
+// 保存の前に、done と total から進捗率を計算し直す。
 // 成功したら、フックに通知するイベントを積む。
 func (s *Store) commit(before, after *Record) error {
+	if after != nil {
+		after.Percentage = percentage(after.Done, after.Total)
+	}
 	if err := s.write(before, after); err != nil {
 		return err
 	}
@@ -145,7 +149,6 @@ func (s *Store) write(before, after *Record) error {
 	if after == nil {
 		return os.Remove(s.path(before.ID))
 	}
-	after.Percentage = percentage(after.Done, after.Total)
 	data, err := json.MarshalIndent(after, "", "  ")
 	if err != nil {
 		return err
