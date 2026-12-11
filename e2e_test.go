@@ -80,7 +80,7 @@ func (e *env) run(args ...string) (string, int) {
 func (e *env) ok(args ...string) string {
 	e.t.Helper()
 	out, code := e.run(args...)
-	if code != 0 {
+	if code != exitOK {
 		e.t.Fatalf("progctl %v: exit %d", args, code)
 	}
 	return out
@@ -297,22 +297,22 @@ func TestErrors(t *testing.T) {
 	id := e.start("--label", "x", "--id", "dup")
 	e.ok("finish", id)
 
-	e.code(1, "update", id, "--inc", "1")             // 終わった記録の更新
-	e.code(1, "finish", id)                           // 終わった記録の finish
-	e.code(1, "start", "--label", "x", "--id", "dup") // 既にある id
-	e.code(3, "get", "nope")
-	e.code(3, "update", "nope", "--inc", "1")
-	e.code(2, "start", "--label", "x", "--id", "../x")
-	e.code(2, "get", "../x")
-	e.code(2, "start")                                  // --label がない
-	e.code(2, "start", "--label", "x", "--total", "-1") // 負の値
-	e.code(2, "start", "--label", "x", "--pid", "0")
-	e.code(2, "update", id) // 何も指定していない
-	e.code(2, "update", id, "--done", "1", "--inc", "1")
-	e.code(2, "finish", id, "--status", "maybe")
-	e.code(2, "clean", "--older-than", "soon")
-	e.code(2, "get")
-	e.code(2, "frobnicate")
+	e.code(exitError, "update", id, "--inc", "1")             // 終わった記録の更新
+	e.code(exitError, "finish", id)                           // 終わった記録の finish
+	e.code(exitError, "start", "--label", "x", "--id", "dup") // 既にある id
+	e.code(exitNotFound, "get", "nope")
+	e.code(exitNotFound, "update", "nope", "--inc", "1")
+	e.code(exitUsage, "start", "--label", "x", "--id", "../x")
+	e.code(exitUsage, "get", "../x")
+	e.code(exitUsage, "start")                                  // --label がない
+	e.code(exitUsage, "start", "--label", "x", "--total", "-1") // 負の値
+	e.code(exitUsage, "start", "--label", "x", "--pid", "0")
+	e.code(exitUsage, "update", id) // 何も指定していない
+	e.code(exitUsage, "update", id, "--done", "1", "--inc", "1")
+	e.code(exitUsage, "finish", id, "--status", "maybe")
+	e.code(exitUsage, "clean", "--older-than", "soon")
+	e.code(exitUsage, "get")
+	e.code(exitUsage, "frobnicate")
 }
 
 func TestParseDuration(t *testing.T) {
@@ -443,7 +443,7 @@ func TestHooksDoNotBlock(t *testing.T) {
 	id := e.start("--label", "x")
 	e.ok("update", id, "--inc", "1")
 	e.ok("finish", id)
-	e.code(1, "finish", id) // フックがあっても既存のエラーの終了コードは変わらない
+	e.code(exitError, "finish", id) // フックがあっても既存のエラーの終了コードは変わらない
 	if elapsed := time.Since(begin); elapsed > time.Second {
 		t.Errorf("commands took %v with a slow hook", elapsed)
 	}
@@ -510,7 +510,7 @@ func TestWait(t *testing.T) {
 		e.ok("update", id, "--inc", "2")
 		e.ok("finish", id)
 		out, code := done()
-		if code != 0 || out != id+"  ok  2/2 items (100.0%)  w\n" {
+		if code != exitOK || out != id+"  ok  2/2 items (100.0%)  w\n" {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 		// --json は get --json と同じ
@@ -524,10 +524,10 @@ func TestWait(t *testing.T) {
 		id := e.start("--label", "w")
 		done := e.waitAsync(id, "--interval", "50ms")
 		e.ok("finish", id, "--status", "fail")
-		if out, code := done(); code != 4 || !strings.HasPrefix(out, id+"  fail  ") {
+		if out, code := done(); code != exitFail || !strings.HasPrefix(out, id+"  fail  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
-		e.code(4, "wait", id)
+		e.code(exitFail, "wait", id)
 	})
 
 	t.Run("stale", func(t *testing.T) {
@@ -540,7 +540,7 @@ func TestWait(t *testing.T) {
 		done := e.waitAsync(id, "--interval", "50ms")
 		cmd.Process.Kill()
 		cmd.Wait()
-		if out, code := done(); code != 5 || !strings.HasPrefix(out, id+"  stale  ") {
+		if out, code := done(); code != exitStale || !strings.HasPrefix(out, id+"  stale  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
@@ -553,21 +553,21 @@ func TestWait(t *testing.T) {
 		if elapsed := time.Since(begin); elapsed < 300*time.Millisecond || elapsed > 5*time.Second {
 			t.Errorf("wait --timeout 300ms took %v", elapsed)
 		}
-		if code != 6 || !strings.HasPrefix(out, id+"  running  ") {
+		if code != exitTimeout || !strings.HasPrefix(out, id+"  running  ") {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
 
 	t.Run("not found", func(t *testing.T) {
 		e := newEnv(t)
-		e.code(3, "wait", "nope")
+		e.code(exitNotFound, "wait", "nope")
 		// 待っている間に記録が消えた場合。clean は running の記録を消さないので、ファイルを直接消す。
 		id := e.start("--label", "w")
 		done := e.waitAsync(id, "--interval", "50ms")
 		if err := os.Remove(filepath.Join(e.dir, "progctl", id+".json")); err != nil {
 			t.Fatal(err)
 		}
-		if out, code := done(); code != 3 || out != "" {
+		if out, code := done(); code != exitNotFound || out != "" {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
 	})
@@ -575,10 +575,10 @@ func TestWait(t *testing.T) {
 	t.Run("usage", func(t *testing.T) {
 		e := newEnv(t)
 		id := e.start("--label", "w")
-		e.code(2, "wait")
-		e.code(2, "wait", "../x")
-		e.code(2, "wait", id, "--interval", "0")
-		e.code(2, "wait", id, "--interval", "soon")
-		e.code(2, "wait", id, "--timeout", "soon")
+		e.code(exitUsage, "wait")
+		e.code(exitUsage, "wait", "../x")
+		e.code(exitUsage, "wait", id, "--interval", "0")
+		e.code(exitUsage, "wait", id, "--interval", "soon")
+		e.code(exitUsage, "wait", id, "--timeout", "soon")
 	})
 }
