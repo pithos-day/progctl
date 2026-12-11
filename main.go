@@ -385,25 +385,9 @@ func cmdWait(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var r *store.Record
-	for {
-		got, err := s.Get(id)
-		if err != nil {
-			return err // 待っている間に clean された場合も ErrNotFound（3）
-		}
-		r = got
-		if r.State != store.StateRunning {
-			break
-		}
-		sleepFor := interval
-		if !deadline.IsZero() {
-			left := time.Until(deadline)
-			if left <= 0 {
-				break // 期限切れ。r は running のまま下の switch でタイムアウトになる
-			}
-			sleepFor = min(sleepFor, left)
-		}
-		time.Sleep(sleepFor)
+	r, err := pollUntilDone(s, id, interval, deadline)
+	if err != nil {
+		return err
 	}
 
 	if *asJSON {
@@ -413,6 +397,34 @@ func cmdWait(args []string, stdout io.Writer) error {
 	} else {
 		fmt.Fprintln(stdout, formatLine(r))
 	}
+	return waitResult(id, r)
+}
+
+// pollUntilDone は記録が running でなくなるか deadline を過ぎるまで interval ごとに読み直す。
+// deadline がゼロなら無期限に待つ。返す記録は最後に読んだもの（期限切れなら running のまま）。
+func pollUntilDone(s *store.Store, id string, interval time.Duration, deadline time.Time) (*store.Record, error) {
+	for {
+		r, err := s.Get(id)
+		if err != nil {
+			return nil, err // 待っている間に clean された場合も ErrNotFound（3）
+		}
+		if r.State != store.StateRunning {
+			return r, nil
+		}
+		sleepFor := interval
+		if !deadline.IsZero() {
+			left := time.Until(deadline)
+			if left <= 0 {
+				return r, nil // 期限切れ。waitResult でタイムアウトになる
+			}
+			sleepFor = min(sleepFor, left)
+		}
+		time.Sleep(sleepFor)
+	}
+}
+
+// waitResult は wait が最後に読んだ記録の状態から、wait の結果（終了コード）を決める。
+func waitResult(id string, r *store.Record) error {
 	switch r.State {
 	case store.StateOK:
 		return nil
