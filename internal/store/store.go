@@ -199,11 +199,11 @@ type StartOptions struct {
 }
 
 func (s *Store) Start(o StartOptions) (*Record, error) {
-	unlock, err := s.lock()
+	unlockAndNotify, err := s.lock()
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer unlockAndNotify() // ロックを外してから、commit した変更をフックに通知する
 
 	id := o.ID
 	if id == "" {
@@ -294,11 +294,11 @@ func (s *Store) modify(id string, change func(*Record)) (*Record, error) {
 	if !ValidID(id) {
 		return nil, ErrInvalidID
 	}
-	unlock, err := s.lock()
+	unlockAndNotify, err := s.lock()
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer unlockAndNotify() // ロックを外してから、commit した変更をフックに通知する
 
 	before, err := s.read(id)
 	if err != nil {
@@ -379,11 +379,11 @@ func (s *Store) readAll() ([]*Record, error) {
 // olderThan が正なら、終わってから（stale は最後の更新から）それより時間が
 // 経ったものだけを削除する。running の記録は削除しない。
 func (s *Store) Clean(olderThan time.Duration) ([]string, error) {
-	unlock, err := s.lock()
+	unlockAndNotify, err := s.lock()
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer unlockAndNotify() // ロックを外してから、commit した変更をフックに通知する
 
 	recs, err := s.readAll()
 	if err != nil {
