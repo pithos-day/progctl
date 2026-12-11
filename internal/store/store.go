@@ -208,13 +208,12 @@ func (s *Store) Start(o StartOptions) (*Record, error) {
 	defer unlockAndNotify() // ロックを外してから、commit した変更をフックに通知する
 
 	id := o.ID
-	if id == "" {
-		for id == "" || s.exists(id) {
-			id = newID()
-		}
-	} else if !ValidID(id) {
+	switch {
+	case id == "":
+		id = s.unusedID()
+	case !ValidID(id):
 		return nil, ErrInvalidID
-	} else if s.exists(id) {
+	case s.exists(id):
 		return nil, fmt.Errorf("%s: %w", id, ErrExists)
 	}
 
@@ -240,6 +239,15 @@ func (s *Store) Start(o StartOptions) (*Record, error) {
 func (s *Store) exists(id string) bool {
 	_, err := os.Lstat(s.path(id))
 	return err == nil
+}
+
+// unusedID は既存の記録と重ならないランダムな id を返す。
+func (s *Store) unusedID() string {
+	for {
+		if id := newID(); !s.exists(id) {
+			return id
+		}
+	}
 }
 
 func newID() string {
