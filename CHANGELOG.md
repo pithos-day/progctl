@@ -2,6 +2,12 @@
 
 このプロジェクトの主な変更を記録します。書式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に、バージョンは [Semantic Versioning](https://semver.org/lang/ja/) に従います。1.0.0 になるまでは、マイナーバージョンが上がるときに後方互換性のない変更が入ることがあります。
 
+## [Unreleased]
+
+### Added
+
+- 終わるまでの残り秒数の見積もり `eta_seconds` を `get --json` / `list --json` とフックに渡す記録に追加しました。開始からの平均の速さで、読み取るたびに計算します。人間向けの出力では `(33.3%, ETA 4m10s)` のように進捗率の後ろに出します。
+
 ## [0.1.0] - 2026-12-11
 
 最初のリリースです。

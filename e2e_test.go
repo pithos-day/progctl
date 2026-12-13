@@ -101,6 +101,7 @@ type record struct {
 	Total      *int64   `json:"total"`
 	Unit       string   `json:"unit"`
 	Percentage *float64 `json:"percentage"`
+	ETASeconds *int64   `json:"eta_seconds"`
 	PID        *int     `json:"pid"`
 	Message    *string  `json:"message"`
 	StartedAt  string   `json:"started_at"`
@@ -211,6 +212,47 @@ func TestUnknownTotalAndLateTotal(t *testing.T) {
 	e.ok("update", id, "--done", "30", "--total", "20")
 	if r := e.get(id); *r.Total != 20 || *r.Percentage != 100 {
 		t.Errorf("late total: %+v", r)
+	}
+}
+
+func TestETA(t *testing.T) {
+	e := newEnv(t)
+	id := e.start("--label", "eta", "--total", "4", "--unit", "files")
+	e.ok("update", id, "--done", "1")
+
+	// 開始を 100 秒前にずらす。1 件に 100 秒かかったので、残り 3 件で約 300 秒。
+	path := e.recordPath(id)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["eta_seconds"] != nil {
+		t.Errorf("file: eta_seconds = %v, want null", raw["eta_seconds"])
+	}
+	raw["started_at"] = time.Now().UTC().Add(-100 * time.Second).Format(time.RFC3339)
+	if data, err = json.Marshal(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 秒への切り捨てと実行時間の分だけ、経過は 99〜102 秒くらいに揺れる。
+	r := e.get(id)
+	if r.ETASeconds == nil || *r.ETASeconds < 297 || *r.ETASeconds > 306 {
+		t.Errorf("running: eta_seconds = %s, want about 300", show(r.ETASeconds))
+	}
+	if line := e.ok("get", id); !strings.Contains(line, "1/4 files (25.0%, ETA 5m0") {
+		t.Errorf("human output = %q", line)
+	}
+
+	e.ok("finish", id)
+	if r := e.get(id); r.ETASeconds != nil {
+		t.Errorf("after finish: eta_seconds = %d, want null", *r.ETASeconds)
 	}
 }
 
@@ -385,6 +427,20 @@ func TestHumanBytes(t *testing.T) {
 	} {
 		if got := humanBytes(n); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestHumanSeconds(t *testing.T) {
+	for n, want := range map[int64]string{
+		0:    "0s",
+		45:   "45s",
+		245:  "4m05s",
+		3600: "1h00m",
+		7380: "2h03m",
+	} {
+		if got := humanSeconds(n); got != want {
+			t.Errorf("humanSeconds(%d) = %q, want %q", n, got, want)
 		}
 	}
 }

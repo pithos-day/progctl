@@ -34,17 +34,19 @@ progctl wait "$id" --timeout 1h          # 終わるまで待つ。ok なら終�
 `get --json` はオブジェクト、`list --json` は配列を 1 行で出力する。値がない項目は省略せず `null` にする。時刻は UTC の RFC3339（秒単位）。
 
 ```json
-{"id":"f6b18c39","label":"dl test","state":"running","done":1,"total":3,"unit":"files","percentage":33.3,"pid":null,"pid_start":null,"message":"a.zip","started_at":"2026-12-10T20:28:36Z","updated_at":"2026-12-10T20:28:36Z","finished_at":null}
+{"id":"f6b18c39","label":"dl test","state":"running","done":1,"total":3,"unit":"files","percentage":33.3,"eta_seconds":250,"pid":null,"pid_start":null,"message":"a.zip","started_at":"2026-12-10T20:28:36Z","updated_at":"2026-12-10T20:28:36Z","finished_at":null}
 ```
 
 `percentage` は `total` があるときだけ計算する（小数第 1 位、100 で頭打ち、`total` が 0 なら 100）。
+
+`eta_seconds` は終わるまでの残り秒数の見積もりで、`started_at` からの平均の速さ（`done` / 経過時間）が続くとして読み取るたびに計算する（ファイルには `null` で書く）。running で、`total` があり、`done` が 1 以上で、開始から 1 秒以上経っているときだけ値が入る。`done` が `total` 以上なら 0。途中で速さが変わる作業（レート制限で待つなど）では、平均に引っ張られてずれる。
 
 ### 人間向けの出力
 
 ```
 <id>  <state>  <progress>  <label>  <message>
-f6b18c39  running  1/3 files (33.3%)  dl test  a.zip
-big1  running  1.2 GiB/3.4 GiB (36.1%)  big
+f6b18c39  running  1/3 files (33.3%, ETA 4m10s)  dl test  a.zip
+big1  running  1.2 GiB/3.4 GiB (36.1%, ETA 1h02m)  big
 ```
 
 ## wait

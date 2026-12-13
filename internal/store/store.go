@@ -108,10 +108,11 @@ func (s *Store) lock() (func(), error) {
 
 // commit は記録を作成・更新する唯一の場所（削除は remove）。before は変更前の
 // 記録で、作成時は nil。呼び出し側はロックを取っておくこと。
-// 保存の前に、done と total から進捗率を計算し直す。
+// 保存の前に、done と total から進捗率を計算し直す。eta_seconds は読み取り時に計算するので保存しない。
 // 成功したら、フックに通知するイベントを積む。イベントの種類はファイルに書いた状態で決める。
 func (s *Store) commit(before, after *Record) error {
 	after.Percentage = percentage(after.Done, after.Total)
+	after.ETASeconds = nil
 	if err := s.write(after); err != nil {
 		return err
 	}
@@ -137,9 +138,9 @@ func (s *Store) remove(r *Record) error {
 }
 
 // queue はフックに通知するイベントを積む。通知する記録は get --json と同じく
-// stale への変換を反映する（r はコピーなので、呼び出し側の記録は変えない）。
+// stale への変換と eta_seconds を反映する（r はコピーなので、呼び出し側の記録は変えない）。
 func (s *Store) queue(name string, r Record) {
-	r.markStaleIfGone()
+	r.annotate()
 	data, err := json.Marshal(&r)
 	if err != nil {
 		return
@@ -176,7 +177,7 @@ func (s *Store) write(r *Record) error {
 	return os.Rename(tmp.Name(), s.path(r.ID))
 }
 
-// read はファイルの内容をそのまま返す（stale への変換はしない）。
+// read はファイルの内容をそのまま返す（stale への変換も eta の計算もしない）。
 func (s *Store) read(id string) (*Record, error) {
 	data, err := os.ReadFile(s.path(id))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -323,7 +324,7 @@ func (s *Store) modify(id string, change func(*Record)) (*Record, error) {
 	if err := s.commit(before, &after); err != nil {
 		return nil, err
 	}
-	after.markStaleIfGone()
+	after.annotate()
 	return &after, nil
 }
 
@@ -335,7 +336,7 @@ func (s *Store) Get(id string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.markStaleIfGone()
+	r.annotate()
 	return r, nil
 }
 
@@ -373,7 +374,7 @@ func (s *Store) readAll() ([]*Record, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.markStaleIfGone()
+		r.annotate()
 		recs = append(recs, r)
 	}
 	sort.Slice(recs, func(i, j int) bool {

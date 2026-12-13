@@ -18,8 +18,8 @@ func formatLine(r *store.Record) string {
 	return strings.Join(fields, "  ")
 }
 
-// formatProgress は "42/100 files (42.0%)" や "1.2 GiB/3.4 GiB (35.3%)" のように進捗を表す。
-// total がなければ "42 files" のように done だけを表す。
+// formatProgress は "42/100 files (42.0%)" や "1.2 GiB/3.4 GiB (35.3%, ETA 4m05s)" のように進捗を表す。
+// total がなければ "42 files" のように done だけを表す。ETA は eta_seconds があるときだけ付ける。
 func formatProgress(r *store.Record) string {
 	amount := func(n int64) string { return fmt.Sprint(n) }
 	suffix := " " + r.Unit
@@ -31,9 +31,26 @@ func formatProgress(r *store.Record) string {
 	}
 	s := amount(r.Done) + "/" + amount(*r.Total) + suffix
 	if r.Percentage != nil {
-		s += fmt.Sprintf(" (%.1f%%)", *r.Percentage)
+		s += fmt.Sprintf(" (%.1f%%", *r.Percentage)
+		if r.ETASeconds != nil {
+			s += ", ETA " + humanSeconds(*r.ETASeconds)
+		}
+		s += ")"
 	}
 	return s
+}
+
+// humanSeconds は秒数を "45s"、"4m05s"、"2h03m" のように表す。1 時間以上では秒を省く。
+func humanSeconds(n int64) string {
+	h, m, s := n/3600, n/60%60, n%60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%dh%02dm", h, m)
+	case m > 0:
+		return fmt.Sprintf("%dm%02ds", m, s)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
 }
 
 // humanBytes はバイト数を "512 B"、"1.2 GiB" のように表す。

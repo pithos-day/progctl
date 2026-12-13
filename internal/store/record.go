@@ -25,6 +25,7 @@ type Record struct {
 	Total      *int64     `json:"total"`
 	Unit       string     `json:"unit"`
 	Percentage *float64   `json:"percentage"`
+	ETASeconds *int64     `json:"eta_seconds"` // 読み取り時に計算する。ファイルには常に null で書く
 	PID        *int       `json:"pid"`
 	PIDStart   *uint64    `json:"pid_start"`
 	Message    *string    `json:"message"`
@@ -52,6 +53,30 @@ func percentage(done int64, total *int64) *float64 {
 	return &p
 }
 
+// eta は、開始からの平均の速さが続くとしたときの残り秒数を返す。
+// running で、total があり、done が 1 以上で、開始から 1 秒以上経っているときだけ計算する。
+// done が total 以上なら 0。
+func eta(r *Record, at time.Time) *int64 {
+	if r.State != StateRunning || r.Total == nil || r.Done <= 0 {
+		return nil
+	}
+	elapsed := at.Sub(r.StartedAt).Seconds()
+	if elapsed < 1 {
+		return nil // 速さを見積もるには短すぎる
+	}
+	remaining := *r.Total - r.Done
+	if remaining <= 0 {
+		var zero int64
+		return &zero
+	}
+	secs := math.Round(elapsed / float64(r.Done) * float64(remaining))
+	if secs >= math.MaxInt64 {
+		return nil
+	}
+	n := int64(secs)
+	return &n
+}
+
 // setPID は pid と、PID の再利用を見分けるための開始時刻を記録する。
 // プロセスが既に存在しない場合は開始時刻を 0 にし、以後は常に stale として扱われる。
 func (r *Record) setPID(pid int) {
@@ -60,8 +85,14 @@ func (r *Record) setPID(pid int) {
 	r.PIDStart = &start
 }
 
+// annotate は読み取り時に決まる値を記録に入れる: stale への変換と eta_seconds。
+// 出力やフックに渡す記録はすべてこれを通す。
+func (r *Record) annotate() {
+	r.markStaleIfGone()
+	r.ETASeconds = eta(r, now())
+}
+
 // markStaleIfGone は、running なのに登録した pid のプロセスが生きていなければ stale にする。
-// get / list / clean はすべてこれを通す。
 func (r *Record) markStaleIfGone() {
 	if r.State != StateRunning || r.PID == nil {
 		return
