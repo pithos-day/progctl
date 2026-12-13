@@ -2,11 +2,15 @@
 
 このプロジェクトの主な変更を記録します。書式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に、バージョンは [Semantic Versioning](https://semver.org/lang/ja/) に従います。1.0.0 になるまでは、マイナーバージョンが上がるときに後方互換性のない変更が入ることがあります。
 
-## [Unreleased]
+## [0.2.0] - 2026-12-14
 
 ### Added
 
 - 終わるまでの残り秒数の見積もり `eta_seconds` を `get --json` / `list --json` とフックに渡す記録に追加しました。開始からの平均の速さで、読み取るたびに計算します。人間向けの出力では `(33.3%, ETA 4m10s)` のように進捗率の後ろに出します。
+
+### Changed
+
+- README を短くし、使い方の詳細を `docs/` に分けました。
 
 ## [0.1.0] - 2026-12-11
 
@@ -22,4 +26,5 @@
 - 状態が変わるたびに `${XDG_CONFIG_HOME:-~/.config}/progctl/hooks.d/` のフックを実行するようにしました。`PROGCTL_NO_HOOKS` で無効にできます。
 - エラーの種類ごとに終了コードを分けました（引数の誤り、id が存在しないなど）。
 
+[0.2.0]: https://github.com/pithos-day/progctl/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pithos-day/progctl/releases/tag/v0.1.0
