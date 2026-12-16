@@ -28,8 +28,8 @@ const (
 )
 
 const usage = `usage:
-  progctl start --label <text> [--total N] [--unit <unit>] [--pid PID] [--id ID]
-  progctl update <id> [--done N | --inc N] [--total N] [--pid PID] [--message <text>]
+  progctl start --label <text> [--total N] [--unit <unit>] [--pid PID] [--id ID] [--note <text>]
+  progctl update <id> [--done N | --inc N] [--total N] [--pid PID] [--message <text>] [--note <text>]
   progctl finish <id> [--status ok|fail] [--message <text>]
   progctl get <id> [--json]
   progctl list [--json] [--all]
@@ -193,8 +193,10 @@ func cmdStart(args []string, stdout io.Writer) error {
 	unit := fs.String("unit", "items", "")
 	id := fs.String("id", "", "")
 	var total, pid optInt
+	var note optString
 	fs.Var(&total, "total", "")
 	fs.Var(&pid, "pid", "")
+	fs.Var(&note, "note", "")
 	if _, err := parse(fs, args, 0); err != nil {
 		return err
 	}
@@ -216,7 +218,10 @@ func cmdStart(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	r, err := s.Start(store.StartOptions{ID: *id, Label: *label, Unit: *unit, Total: total.v, PID: p})
+	r, err := s.Start(store.StartOptions{
+		ID: *id, Label: *label, Unit: *unit, Total: total.v, PID: p,
+		Cwd: currentDir(), Note: startNote(note),
+	})
 	if err != nil {
 		return err
 	}
@@ -224,15 +229,42 @@ func cmdStart(args []string, stdout io.Writer) error {
 	return nil
 }
 
+// noteEnv は start がメモの既定値として読む環境変数。ラッパーや設定から、
+// start を呼ぶ側を書き換えずに文脈を残すために使う。
+const noteEnv = "PROGCTL_NOTE"
+
+// startNote は start で記録するメモを返す。--note があればそれを使い、
+// なければ環境変数 PROGCTL_NOTE を使う。どちらも空ならメモなし（nil）。
+func startNote(flag optString) *string {
+	note := os.Getenv(noteEnv)
+	if flag.v != nil {
+		note = *flag.v
+	}
+	if note == "" {
+		return nil
+	}
+	return &note
+}
+
+// currentDir は作業ディレクトリを返す。取得できなければ nil。
+func currentDir() *string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil
+	}
+	return &dir
+}
+
 func cmdUpdate(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	var done, inc, total, pid optInt
-	var message optString
+	var message, note optString
 	fs.Var(&done, "done", "")
 	fs.Var(&inc, "inc", "")
 	fs.Var(&total, "total", "")
 	fs.Var(&pid, "pid", "")
 	fs.Var(&message, "message", "")
+	fs.Var(&note, "note", "")
 	pos, err := parse(fs, args, 1)
 	if err != nil {
 		return err
@@ -241,7 +273,7 @@ func cmdUpdate(args []string, stdout io.Writer) error {
 		return usagef("--done and --inc cannot be used together")
 	}
 	if fs.NFlag() == 0 {
-		return usagef("nothing to update (use --done, --inc, --total, --pid or --message)")
+		return usagef("nothing to update (use --done, --inc, --total, --pid, --message or --note)")
 	}
 	p, err := pidFlag(pid)
 	if err != nil {
@@ -253,7 +285,7 @@ func cmdUpdate(args []string, stdout io.Writer) error {
 		return err
 	}
 	_, err = s.Update(pos[0], store.UpdateOptions{
-		Done: done.v, Inc: inc.v, Total: total.v, PID: p, Message: message.v,
+		Done: done.v, Inc: inc.v, Total: total.v, PID: p, Message: message.v, Note: note.v,
 	})
 	return err
 }
@@ -299,6 +331,7 @@ func cmdGet(args []string, stdout io.Writer) error {
 		return writeJSON(stdout, r)
 	}
 	fmt.Fprintln(stdout, formatLine(r))
+	fmt.Fprint(stdout, formatDetail(r))
 	return nil
 }
 
@@ -389,6 +422,7 @@ func cmdWait(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	r = r.WithoutDetail() // cwd と note を出すのは get だけ
 
 	if *asJSON {
 		if err := writeJSON(stdout, r); err != nil {

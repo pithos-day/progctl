@@ -139,7 +139,9 @@ func (s *Store) remove(r *Record) error {
 
 // queue はフックに通知するイベントを積む。通知する記録は get --json と同じく
 // stale への変換と eta_seconds を反映する（r はコピーなので、呼び出し側の記録は変えない）。
+// Detail（cwd と note）は渡さない。
 func (s *Store) queue(name string, r Record) {
+	r.Detail = nil
 	r.annotate()
 	data, err := json.Marshal(&r)
 	if err != nil {
@@ -178,6 +180,7 @@ func (s *Store) write(r *Record) error {
 }
 
 // read はファイルの内容をそのまま返す（stale への変換も eta の計算もしない）。
+// cwd と note がない古い記録でも、Detail は nil にしない。
 func (s *Store) read(id string) (*Record, error) {
 	data, err := os.ReadFile(s.path(id))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -190,6 +193,9 @@ func (s *Store) read(id string) (*Record, error) {
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, fmt.Errorf("%s: broken record: %w", id, err)
 	}
+	if r.Detail == nil {
+		r.Detail = &Detail{}
+	}
 	return &r, nil
 }
 
@@ -199,6 +205,8 @@ type StartOptions struct {
 	Unit  string
 	Total *int64
 	PID   *int
+	Cwd   *string
+	Note  *string
 }
 
 func (s *Store) Start(o StartOptions) (*Record, error) {
@@ -227,6 +235,7 @@ func (s *Store) Start(o StartOptions) (*Record, error) {
 		Unit:      o.Unit,
 		StartedAt: t,
 		UpdatedAt: t,
+		Detail:    &Detail{Cwd: o.Cwd, Note: o.Note},
 	}
 	if o.PID != nil {
 		r.setPID(*o.PID)
@@ -260,12 +269,14 @@ func newID() string {
 }
 
 // UpdateOptions の nil の項目は変更しない。Done と Inc は同時に指定しない。
+// Note は置き換えで、空文字列ならメモを消す。
 type UpdateOptions struct {
 	Done    *int64
 	Inc     *int64
 	Total   *int64
 	PID     *int
 	Message *string
+	Note    *string
 }
 
 func (s *Store) Update(id string, o UpdateOptions) (*Record, error) {
@@ -284,6 +295,12 @@ func (s *Store) Update(id string, o UpdateOptions) (*Record, error) {
 		}
 		if o.Message != nil {
 			r.Message = o.Message
+		}
+		if o.Note != nil {
+			r.Note = o.Note
+			if *o.Note == "" {
+				r.Note = nil
+			}
 		}
 	})
 }
@@ -319,6 +336,8 @@ func (s *Store) modify(id string, change func(*Record)) (*Record, error) {
 		return nil, fmt.Errorf("%s: %w (%s)", id, ErrFinished, before.State)
 	}
 	after := *before
+	detail := *before.Detail // after の変更が before に及ばないよう、ポインタの先もコピーする
+	after.Detail = &detail
 	change(&after)
 	after.UpdatedAt = now()
 	if err := s.commit(before, &after); err != nil {
@@ -341,7 +360,7 @@ func (s *Store) Get(id string) (*Record, error) {
 }
 
 // List は記録を started_at（同じなら id）の順に返す。
-// all が false なら running と stale だけを返す。
+// all が false なら running と stale だけを返す。Detail（cwd と note）は含めない。
 func (s *Store) List(all bool) ([]*Record, error) {
 	recs, err := s.readAll()
 	if err != nil {
@@ -350,7 +369,7 @@ func (s *Store) List(all bool) ([]*Record, error) {
 	out := []*Record{} // list --json で、記録がないときに null でなく [] を出す
 	for _, r := range recs {
 		if all || r.State == StateRunning || r.State == StateStale {
-			out = append(out, r)
+			out = append(out, r.WithoutDetail())
 		}
 	}
 	return out, nil

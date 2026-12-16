@@ -50,6 +50,7 @@ func (e *env) environ() []string {
 		"XDG_RUNTIME_DIR="+e.dir,
 		"XDG_CONFIG_HOME="+e.config,
 		"PROGCTL_NO_HOOKS=",
+		"PROGCTL_NOTE=", // 実行する人の環境のメモをテストに持ち込まない
 	), e.extra...)
 }
 
@@ -131,6 +132,18 @@ func (e *env) get(id string) record {
 	return r
 }
 
+// getBrief は get --json の出力から cwd と note を除いたものを返す。
+// list / wait / フックに渡す記録はこの形になる。
+func (e *env) getBrief(id string) string {
+	e.t.Helper()
+	out := e.ok("get", id, "--json")
+	i := strings.Index(out, `,"cwd":`)
+	if i < 0 {
+		e.t.Fatalf("get --json has no cwd: %q", out)
+	}
+	return out[:i] + "}\n"
+}
+
 func (e *env) list(args ...string) []record {
 	e.t.Helper()
 	var rs []record
@@ -188,7 +201,7 @@ func TestFlow(t *testing.T) {
 	if got := e.list("--all"); len(got) != 1 || got[0].ID != id {
 		t.Errorf("list --all = %+v", got)
 	}
-	if line := e.ok("get", id); line != id+"  ok  3/4 files (75.0%)  download  c.zip\n" {
+	if line := e.ok("get", id); !strings.HasPrefix(line, id+"  ok  3/4 files (75.0%)  download  c.zip\n") {
 		t.Errorf("human output = %q", line)
 	}
 }
@@ -445,6 +458,130 @@ func TestHumanSeconds(t *testing.T) {
 	}
 }
 
+// detail は get --json のうち、get だけが出す項目。
+type detail struct {
+	Cwd  *string `json:"cwd"`
+	Note *string `json:"note"`
+}
+
+func (e *env) detail(id string) detail {
+	e.t.Helper()
+	var d detail
+	if err := json.Unmarshal([]byte(e.ok("get", id, "--json")), &d); err != nil {
+		e.t.Fatal(err)
+	}
+	return d
+}
+
+func TestNote(t *testing.T) {
+	e := newEnv(t)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// メモなし: note は null、cwd は start を実行したディレクトリ
+	plain := e.start("--label", "plain")
+	if d := e.detail(plain); d.Note != nil || d.Cwd == nil || *d.Cwd != wd {
+		t.Errorf("plain: cwd = %s, note = %s, want %s and null", show(d.Cwd), show(d.Note), wd)
+	}
+	if got, want := e.ok("get", plain), plain+"  running  0 items  plain\n  cwd: "+wd+"\n"; got != want {
+		t.Errorf("plain: human output = %q, want %q", got, want)
+	}
+
+	// --note: 複数行のメモが JSON でそのまま残り、人間向けの出力では字下げされる
+	id := e.start("--label", "job", "--note", "first\nsecond")
+	if d := e.detail(id); d.Note == nil || *d.Note != "first\nsecond" {
+		t.Errorf("--note: note = %s", show(d.Note))
+	}
+	if got, want := e.ok("get", id), id+"  running  0 items  job\n  cwd: "+wd+"\n  note: first\n        second\n"; got != want {
+		t.Errorf("--note: human output = %q, want %q", got, want)
+	}
+
+	// cwd と note を出すのは get だけ
+	for name, out := range map[string]string{
+		"list":        e.ok("list"),
+		"list --json": e.ok("list", "--json"),
+		"wait":        first(e.run("wait", id, "--timeout", "0")),
+		"wait --json": first(e.run("wait", id, "--timeout", "0", "--json")),
+	} {
+		if strings.Contains(out, "first") || strings.Contains(out, "cwd") || strings.Contains(out, "note") {
+			t.Errorf("%s shows the detail: %q", name, out)
+		}
+	}
+
+	// update --note は置き換え。他の項目は変えない。空文字列ならメモを消す
+	e.ok("update", id, "--note", "replaced")
+	if d := e.detail(id); d.Note == nil || *d.Note != "replaced" || d.Cwd == nil || *d.Cwd != wd {
+		t.Errorf("update --note: cwd = %s, note = %s", show(d.Cwd), show(d.Note))
+	}
+	e.ok("update", id, "--inc", "1")
+	if d := e.detail(id); d.Note == nil || *d.Note != "replaced" {
+		t.Errorf("update --inc changed the note: %s", show(d.Note))
+	}
+	e.ok("update", id, "--note", "")
+	if d := e.detail(id); d.Note != nil {
+		t.Errorf("update --note \"\": note = %s, want null", show(d.Note))
+	}
+
+	// 終わった作業のメモは残り、変更はできない
+	e.ok("update", id, "--note", "kept")
+	e.ok("finish", id)
+	e.code(exitError, "update", id, "--note", "late")
+	if d := e.detail(id); d.Note == nil || *d.Note != "kept" {
+		t.Errorf("after finish: note = %s, want kept", show(d.Note))
+	}
+}
+
+// first は 2 つの戻り値のうち 1 つ目を返す（終了コードを見ない呼び出し用）。
+func first(out string, _ int) string { return out }
+
+func TestNoteEnv(t *testing.T) {
+	e := newEnv(t)
+	e.extra = []string{"PROGCTL_NOTE=from-env"}
+
+	// --note がなければ PROGCTL_NOTE を使う
+	id := e.start("--label", "env")
+	if d := e.detail(id); d.Note == nil || *d.Note != "from-env" {
+		t.Errorf("env: note = %s, want from-env", show(d.Note))
+	}
+	// --note があればそちらを使う。空文字列ならメモなし
+	id = e.start("--label", "flag", "--note", "from-flag")
+	if d := e.detail(id); d.Note == nil || *d.Note != "from-flag" {
+		t.Errorf("flag: note = %s, want from-flag", show(d.Note))
+	}
+	id = e.start("--label", "empty", "--note", "")
+	if d := e.detail(id); d.Note != nil {
+		t.Errorf("empty flag: note = %s, want null", show(d.Note))
+	}
+	// update は PROGCTL_NOTE を読まない
+	id = e.start("--label", "update", "--note", "original")
+	e.ok("update", id, "--inc", "1")
+	if d := e.detail(id); d.Note == nil || *d.Note != "original" {
+		t.Errorf("update: note = %s, want original", show(d.Note))
+	}
+}
+
+// cwd と note がない記録（0.2.0 以前のもの）も読めて、更新もできる。
+func TestRecordWithoutDetail(t *testing.T) {
+	e := newEnv(t)
+	id := e.start("--label", "old")
+	old := `{"id":"` + id + `","label":"old","state":"running","done":0,"total":null,"unit":"items","percentage":null,"eta_seconds":null,"pid":null,"pid_start":null,"message":null,"started_at":"2026-12-10T20:28:36Z","updated_at":"2026-12-10T20:28:36Z","finished_at":null}`
+	if err := os.WriteFile(e.recordPath(id), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.ok("get", id, "--json"); !strings.HasSuffix(got, `,"cwd":null,"note":null}`+"\n") {
+		t.Errorf("get --json = %q", got)
+	}
+	if got, want := e.ok("get", id), id+"  running  0 items  old\n"; got != want {
+		t.Errorf("human output = %q, want %q", got, want)
+	}
+	e.ok("update", id, "--note", "added")
+	if d := e.detail(id); d.Cwd != nil || d.Note == nil || *d.Note != "added" {
+		t.Errorf("after update: cwd = %s, note = %s", show(d.Cwd), show(d.Note))
+	}
+}
+
 // hook は hooks.d に実行可能なスクリプトを置く。
 func (e *env) hook(name, script string) {
 	e.t.Helper()
@@ -505,7 +642,7 @@ echo b >> "$f" && mv "$f" "$f.done"
 	}
 
 	id := e.start("--label", "hooked", "--total", "2")
-	afterStart := e.ok("get", id, "--json")
+	afterStart := e.getBrief(id)
 	if got, want := waitFile(t, filepath.Join(out, "start-"+id)), "start "+id+" running\n"+afterStart; got != want {
 		t.Errorf("start hook got %q, want %q", got, want)
 	}
@@ -514,13 +651,13 @@ echo b >> "$f" && mv "$f" "$f.done"
 	}
 
 	e.ok("update", id, "--inc", "1", "--message", "a.zip")
-	afterUpdate := e.ok("get", id, "--json")
+	afterUpdate := e.getBrief(id)
 	if got, want := waitFile(t, filepath.Join(out, "update-"+id)), "update "+id+" running\n"+afterUpdate; got != want {
 		t.Errorf("update hook got %q, want %q", got, want)
 	}
 
 	e.ok("finish", id, "--status", "fail")
-	afterFinish := e.ok("get", id, "--json")
+	afterFinish := e.getBrief(id)
 	if got, want := waitFile(t, filepath.Join(out, "finish-"+id)), "finish "+id+" fail\n"+afterFinish; got != want {
 		t.Errorf("finish hook got %q, want %q", got, want)
 	}
@@ -627,8 +764,8 @@ func TestWait(t *testing.T) {
 		if code != exitOK || out != id+"  ok  2/2 items (100.0%)  w\n" {
 			t.Errorf("wait = %q, exit %d", out, code)
 		}
-		// --json は get --json と同じ
-		if out, want := e.ok("wait", id, "--json"), e.ok("get", id, "--json"); out != want {
+		// --json は get --json から cwd と note を除いたもの
+		if out, want := e.ok("wait", id, "--json"), e.getBrief(id); out != want {
 			t.Errorf("wait --json = %q, want %q", out, want)
 		}
 	})
