@@ -2,6 +2,19 @@
 
 このプロジェクトの主な変更を記録します。書式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に、バージョンは [Semantic Versioning](https://semver.org/lang/ja/) に従います。1.0.0 になるまでは、マイナーバージョンが上がるときに後方互換性のない変更が入ることがあります。
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- 作業の文脈を残すメモ `note` を追加しました。`start --note` で書き、`update --note` で置き換えます。`start` に `--note` がなければ、環境変数 `PROGCTL_NOTE` の値を使います。
+- `start` を実行した作業ディレクトリ `cwd` を自動で記録するようにしました。
+- `cwd` と `note` は `get` と `get --json` だけが出力します。`list`、`wait`、フックに渡す記録には含めません。
+
+### Changed
+
+- 人間向けの `get` の出力が、`cwd` や `note` があるときは複数行になりました。1 行目は今までと同じ形です。
+- `wait --json` とフックに渡す記録は、`get --json` と同じ形ではなくなりました（`cwd` と `note` のキーがありません）。
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
@@ -26,5 +39,6 @@
 - 状態が変わるたびに `${XDG_CONFIG_HOME:-~/.config}/progctl/hooks.d/` のフックを実行するようにしました。`PROGCTL_NO_HOOKS` で無効にできます。
 - エラーの種類ごとに終了コードを分けました（引数の誤り、id が存在しないなど）。
 
+[0.3.0]: https://github.com/pithos-day/progctl/releases/tag/v0.3.0
 [0.2.0]: https://github.com/pithos-day/progctl/releases/tag/v0.2.0
 [0.1.0]: https://github.com/pithos-day/progctl/releases/tag/v0.1.0
