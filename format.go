@@ -18,6 +18,30 @@ func formatLine(r *store.Record) string {
 	return strings.Join(fields, "  ")
 }
 
+// formatDetail は get だけが出す cwd と note を、formatLine の行に続く行にする。
+// 値がある項目だけを出し、どちらもなければ空文字列を返す。各行は空白 2 つで字下げし、
+// 複数行のメモの 2 行目以降は、1 行目の本文の位置にそろえる。
+func formatDetail(r *store.Record) string {
+	if r.Detail == nil {
+		return ""
+	}
+	var b strings.Builder
+	if r.Cwd != nil {
+		fmt.Fprintf(&b, "  cwd: %s\n", oneLine(*r.Cwd))
+	}
+	if r.Note != nil {
+		lines := strings.Split(strings.TrimRight(*r.Note, "\n"), "\n")
+		for i, line := range lines {
+			prefix := "  note: "
+			if i > 0 {
+				prefix = "        "
+			}
+			fmt.Fprintf(&b, "%s%s\n", prefix, oneLine(line))
+		}
+	}
+	return b.String()
+}
+
 // formatProgress は "42/100 files (42.0%)" や "1.2 GiB/3.4 GiB (35.3%, ETA 4m05s)" のように進捗を表す。
 // total がなければ "42 files" のように done だけを表す。ETA は eta_seconds があるときだけ付ける。
 func formatProgress(r *store.Record) string {

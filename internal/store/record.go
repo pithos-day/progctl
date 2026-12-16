@@ -17,6 +17,8 @@ const (
 
 // Record は 1 件の作業の記録で、<id>.json の中身そのもの。
 // 値がない項目は省略せず null にする。
+// Detail は get だけが出力する項目で、list / wait / フックに渡す記録では nil にして
+// キーごと省く（WithoutDetail）。
 type Record struct {
 	ID         string     `json:"id"`
 	Label      string     `json:"label"`
@@ -32,6 +34,20 @@ type Record struct {
 	StartedAt  time.Time  `json:"started_at"`
 	UpdatedAt  time.Time  `json:"updated_at"`
 	FinishedAt *time.Time `json:"finished_at"`
+	*Detail
+}
+
+// Detail は get だけが出力する項目。
+type Detail struct {
+	Cwd  *string `json:"cwd"`  // start を実行した作業ディレクトリ
+	Note *string `json:"note"` // 作業の文脈を残す自由記述のメモ
+}
+
+// WithoutDetail は Detail を除いた記録のコピーを返す。
+func (r *Record) WithoutDetail() *Record {
+	c := *r
+	c.Detail = nil
+	return &c
 }
 
 // now は記録に使う現在時刻。JSON の形を安定させるため、UTC の秒単位にそろえる。

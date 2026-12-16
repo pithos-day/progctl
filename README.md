@@ -20,10 +20,10 @@ progctl <コマンド> [オプション] [<id>]
 
 | コマンド | 説明 |
 |---|---|
-| `start --label <text> [--total N] [--unit <unit>] [--pid PID] [--id ID]` | 作業を登録し、id だけを出力する（`--unit` 既定 `items`、`--id` 省略時は 8 文字の hex） |
-| `update <id> [--done N \| --inc N] [--total N] [--pid PID] [--message <text>]` | 進捗を更新する。少なくとも 1 つ指定する。`--inc` は並列に呼んでも壊れない |
+| `start --label <text> [--total N] [--unit <unit>] [--pid PID] [--id ID] [--note <text>]` | 作業を登録し、id だけを出力する（`--unit` 既定 `items`、`--id` 省略時は 8 文字の hex） |
+| `update <id> [--done N \| --inc N] [--total N] [--pid PID] [--message <text>] [--note <text>]` | 進捗を更新する。少なくとも 1 つ指定する。`--inc` は並列に呼んでも壊れない |
 | `finish <id> [--status ok\|fail] [--message <text>]` | 完了・失敗として記録する（既定 `ok`） |
-| `get <id> [--json]` | 1 件を表示する |
+| `get <id> [--json]` | 1 件を表示する。`start` した作業ディレクトリ（`cwd`）とメモ（`note`）も出す |
 | `list [--json] [--all]` | running と stale を表示する。`--all` で ok / fail も含める |
 | `clean [--older-than <duration>]` | ok / fail / stale の記録を削除し、削除した id を出力する |
 | `wait <id> [--timeout <duration>] [--interval <duration>] [--json]` | ok / fail / stale になるまで待ち、最後の状態を出力する（`--interval` 既定 `1s`）。詳しくは [docs/usage.md](docs/usage.md#wait) |
@@ -31,6 +31,7 @@ progctl <コマンド> [オプション] [<id>]
 - duration は `30m`、`2h`、`7d`、`1d12h` のように書く
 - 記録は `$XDG_RUNTIME_DIR/progctl/` に保存する。詳しくは [docs/usage.md](docs/usage.md#記録と状態)
 - `--json` の形と人間向けの出力の形。詳しくは [docs/usage.md](docs/usage.md#出力形式)
+- `--note` は作業の文脈を残すメモで、`get` だけが出す。詳しくは [docs/usage.md](docs/usage.md#cwd-と-note)
 - 終了コードはエラーの種類ごとに分かれる。詳しくは [docs/usage.md](docs/usage.md#終了コード)
 - 状態が変わるたびにフックを実行できる。詳しくは [docs/hooks.md](docs/hooks.md#置き場所と実行順)
 

@@ -14,7 +14,7 @@
 | `PROGCTL_ID` | 作業の id |
 | `PROGCTL_STATE` | 記録の状態（`running` / `ok` / `fail` / `stale`） |
 
-stdin には記録の JSON（`get --json` と同じ形）を渡す。`clean` のときは削除前の記録。
+stdin には記録の JSON（`get --json` から `cwd` と `note` を除いた形。`list --json` の 1 件と同じ）を渡す。`clean` のときは削除前の記録。
 
 ```sh
 #!/bin/sh
